@@ -14,6 +14,10 @@ import threading
 DEFAULTS = {
     # 0 means "use the default output device's loopback" (see --list-devices).
     "device_index": 0,
+    # Durable key for the capture device: WASAPI loopback indexes reshuffle when
+    # the device graph changes (plug/unplug, reboot, driver update), so the name
+    # the user picked is preferred at resolve time and device_index is a fallback.
+    "device_name": "",
     "sample_rate": 48000,
     "channels": 2,
     "frame_ms": 10,
@@ -121,6 +125,10 @@ def _coerce(key, raw):
         if value < 0 or value > 65535:
             raise ValueError("device_index out of range")
         return value
+    if key == "device_name":
+        if not isinstance(raw, str):
+            raise ValueError("device_name must be a string")
+        return raw.strip()
     if key == "sample_rate":
         value = int(raw)
         if value not in SUPPORTED_RATES:

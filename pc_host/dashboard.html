@@ -105,7 +105,7 @@
 </main>
 
 <script>
-const NUM = ["device_index", "sample_rate", "frame_ms", "host_gain_db"];
+const NUM = ["sample_rate", "frame_ms", "host_gain_db"];
 let dirty = false;
 
 function escapeHtml(v) {
@@ -138,12 +138,21 @@ async function refresh() {
       sel.innerHTML = "";
       s.devices.forEach(d => {
         const o = document.createElement("option");
-        o.value = d.index;
+        o.value = d.name;
+        o.dataset.index = d.index;
         o.textContent = `${d.name} (${d.rate} Hz)`;
         sel.appendChild(o);
       });
     }
-    ["device_index", "sample_rate", "frame_ms", "host_gain_db"].forEach(k => {
+    const devSel = document.getElementById("device_index");
+    if (document.activeElement !== devSel) {
+      // Prefer the stable name; fall back to the (possibly stale) index.
+      const opts = Array.from(devSel.options);
+      const match = opts.find(o => o.value === s.settings.device_name)
+        || opts.find(o => String(o.dataset.index) === String(s.settings.device_index));
+      if (match) devSel.value = match.value;
+    }
+    ["sample_rate", "frame_ms", "host_gain_db"].forEach(k => {
       const el = document.getElementById(k);
       if (document.activeElement !== el) el.value = s.settings[k];
     });
@@ -165,6 +174,10 @@ document.getElementById("host_gain_db").addEventListener("input", e => {
 async function save() {
   const body = {};
   NUM.forEach(k => body[k] = Number(document.getElementById(k).value));
+  const devSel = document.getElementById("device_index");
+  const opt = devSel.options[devSel.selectedIndex];
+  body.device_name = opt ? opt.value : "";
+  body.device_index = opt && opt.dataset.index != null ? Number(opt.dataset.index) : 0;
   body.send_when_idle = document.getElementById("send_when_idle").value === "true";
   body.verbose = document.getElementById("verbose").value === "true";
   let r;

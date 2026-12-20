@@ -96,6 +96,8 @@ class Host:
         self.cfg = Config(CONFIG_PATH)
         if args.device_index is not None:
             self.cfg.update({"device_index": args.device_index})
+        if args.device_name is not None:
+            self.cfg.update({"device_name": args.device_name})
         if args.sample_rate is not None:
             self.cfg.update({"sample_rate": args.sample_rate})
         if args.frame_ms is not None:
@@ -103,7 +105,10 @@ class Host:
 
         self.seq = 0
         self.packets = 0
-        self.last_packets = 0
+        # Streaming rate owned solely by telemetry(); status() only reads these
+        # so dashboard polling can't steal the delta (fixes the pps race).
+        self._rate_pps = 0.0
+        self._rate_bitrate_kbps = 0.0
         self.overruns = 0          # capture frames dropped locally (ring full)
         self.client_addr = None
         self.connected = False
@@ -115,6 +120,7 @@ class Host:
         self.volume_scalar = 1.0   # single gain authority; 1.0 = bit-perfect
         self.started_at = time.time()
         self._streaming = False
+        self.capture_error = None  # last capture failure reason (None = healthy)
         self._ring = collections.deque()
         self._ring_lock = threading.Lock()
         self.latency_ms = None
@@ -183,13 +189,15 @@ class Host:
 
     def _on_config_change(self, changed):
         self.note(f"settings changed: {json.dumps(changed)}")
-        if "sample_rate" in changed or "device_index" in changed or "frame_ms" in changed:
+        if ("sample_rate" in changed or "device_index" in changed
+                or "device_name" in changed or "frame_ms" in changed):
             threading.Thread(target=self.restart_capture, daemon=True).start()
             # Tell the phone so it rebuilds its output chain instead of playing
             # mismatched-rate data until the buffer trim silently skips (audit B4).
             if self.connected and self.client_addr:
                 event = ("rate_changed" if "sample_rate" in changed
-                         else "device_changed" if "device_index" in changed
+                         else "device_changed" if ("device_index" in changed
+                                                   or "device_name" in changed)
                          else "capture_restarted")
                 rate = int(self.cfg.get("sample_rate"))
                 self._broadcast_track({"stream_event": {
@@ -200,7 +208,7 @@ class Host:
                         "bit_depth": 16,
                         "codec": RATE_TO_CODEC.get(rate, 0),
                         "frame_ms": int(self.cfg.get("frame_ms")),
-                        "buffer_target_ms": 120,
+                        "buffer_target_ms": 60,
                     },
                 }})
 
@@ -221,28 +229,56 @@ class Host:
             p.terminate()
 
     def _pick_loopback(self):
-        """Resolve the configured device index, falling back to the default loopback.
+        """Resolve the configured capture device, falling back to the default loopback.
 
-        A stale index (device unplugged, enumeration shifted) must NOT kill the
-        pipeline: if the configured index cannot be resolved, note it and fall
-        through to the default WASAPI loopback instead of raising.
+        Preference order, most durable first:
+          1. device_name - WASAPI loopback indexes reshuffle whenever the device
+             graph changes (plug/unplug, reboot, driver update), so the name the
+             user picked is the stable key and is tried first.
+          2. device_index - legacy/secondary hint, used when no name is stored.
+          3. the system default loopback - a stale or missing choice must NEVER
+             kill the pipeline, so note it and fall through instead of raising.
+
+        Resolution scans get_loopback_device_info_generator() instead of
+        get_device_info_by_index(), because the latter raises "Invalid device
+        info" (-9996) for loopback endpoints that enumerate perfectly well -
+        which would otherwise make the configured device silently fall back to
+        the system default and ignore the user's picker choice.
         """
         p = pyaudio.PyAudio()
         try:
+            try:
+                devs = list(p.get_loopback_device_info_generator())
+            except Exception as exc:
+                self.note(f"device scan failed ({exc}); using default loopback")
+                devs = []
+            want_name = str(self.cfg.get("device_name") or "").strip()
+            if want_name:
+                match = self._match_device(devs, want_name)
+                if match is not None:
+                    return match
+                self.note(f"device '{want_name}' not among loopback devices; trying index/default")
             idx = int(self.cfg.get("device_index") or 0)
             if idx:
-                try:
-                    info = p.get_device_info_by_index(idx)
-                except Exception as exc:
-                    self.note(f"device {idx} unavailable ({exc}); using default loopback")
-                    info = None
-                if info and info.get("isLoopbackDevice", False):
-                    return info
-                if info is not None:
-                    self.note(f"device {idx} is not a loopback endpoint; using default loopback")
+                match = next((d for d in devs if int(d["index"]) == idx), None)
+                if match is not None:
+                    return match
+                self.note(f"device {idx} not among loopback devices; using default loopback")
             return p.get_default_wasapi_loopback()
         finally:
             p.terminate()
+
+    @staticmethod
+    def _match_device(devs, name):
+        """Find a device by name: exact match first, then case/whitespace-insensitive."""
+        for d in devs:
+            if str(d.get("name", "")) == name:
+                return d
+        target = " ".join(name.lower().split())
+        for d in devs:
+            if " ".join(str(d.get("name", "")).lower().split()) == target:
+                return d
+        return None
 
     # ---------- audio pipeline ----------
 
@@ -284,17 +320,18 @@ class Host:
         behind the GIL-heavy control, discovery or dashboard paths. Payloads
         stay bit-perfect in v2: gain is a control-channel scalar, and only
         legacy v1 clients still get gain baked into the payload.
+
+        Rate handling is deliberately forgiving. A device whose native mix rate
+        differs from the configured sample_rate (VB-Audio's virtual cable runs
+        at 48 kHz while the host asked for 44.1 kHz) used to fail to open and
+        then die silently, leaving the phone connected but starved. We now try
+        the configured rate first, fall back to the device's own
+        defaultSampleRate, and snap the setting to whichever rate actually
+        opens so the phone is always told the truth. Persistent failures are
+        recorded in self.capture_error (surfaced on the dashboard) and retried
+        with a capped backoff instead of vanishing.
         """
-        rate = int(self.cfg.get("sample_rate"))
         frame_ms = int(self.cfg.get("frame_ms"))
-        frames = max(1, int(rate * frame_ms / 1000))
-        try:
-            dev = self._pick_loopback()
-        except Exception as exc:
-            self.note(f"no loopback device available: {exc}")
-            return
-        self.device_name = dev["name"]
-        codec = RATE_TO_CODEC.get(rate, 0)
         with self._ring_lock:
             self._ring.clear()
         ring_frames = RING_CUSHION_FRAMES
@@ -308,42 +345,113 @@ class Host:
                 self._ring.append((time.perf_counter_ns() // 1000, in_data))
             return (None, pyaudio.paContinue)
 
-        p = pyaudio.PyAudio()
-        stream = None
-        try:
-            stream = p.open(rate=rate,
-                            channels=2,
-                            format=pyaudio.paInt16,
-                            input=True,
-                            frames_per_buffer=frames,
-                            input_device_index=dev["index"],
-                            stream_callback=callback)
-        except Exception as exc:
-            self.note(f"could not open {self.device_name} at {rate} Hz: {exc}")
-            p.terminate()
-            return
-        self._streaming = True
-        self.note(f"capturing '{self.device_name}' @ {rate} Hz, {frame_ms} ms frames")
+        backoff = 1.0
+        while not stop.is_set():
+            try:
+                dev = self._pick_loopback()
+            except Exception as exc:
+                self._note_capture_error(f"no loopback device available: {exc}", backoff)
+                if stop.wait(backoff):
+                    return
+                backoff = min(backoff * 2.0, 10.0)
+                continue
 
-        packer = threading.Thread(target=self._packetizer, args=(stop, codec),
-                                  daemon=True, name="wpaudio-packetize")
-        packer.start()
-        try:
-            while not stop.is_set():
-                time.sleep(0.2)
-        except Exception as exc:
-            if not stop.is_set():
-                self.note(f"audio loop stopped: {exc}")
-        finally:
-            stop.set()
-            packer.join(timeout=2.0)
-            self._streaming = False
+            self.device_name = dev["name"]
+            cfg_rate = int(self.cfg.get("sample_rate"))
+            dev_rate = int(round(float(dev.get("defaultSampleRate") or 0)))
+            # Configured rate first (respects the user's choice), then the
+            # device's native mix rate, which WASAPI loopback always accepts.
+            candidates = [r for r in dict.fromkeys((cfg_rate, dev_rate))
+                          if r in SUPPORTED_RATES]
+            if not candidates:
+                candidates = [cfg_rate]
+
+            p = pyaudio.PyAudio()
+            stream = None
+            used_rate = None
+            last_exc = None
+            for r in candidates:
+                try:
+                    stream = p.open(rate=r,
+                                    channels=2,
+                                    format=pyaudio.paInt16,
+                                    input=True,
+                                    frames_per_buffer=max(1, int(r * frame_ms / 1000)),
+                                    input_device_index=dev["index"],
+                                    stream_callback=callback)
+                    used_rate = r
+                    break
+                except Exception as exc:
+                    last_exc = exc
+            if stream is None:
+                self._close_stream(stream, p)
+                tried = "/".join(str(r) for r in candidates)
+                self._note_capture_error(
+                    f"could not open '{dev['name']}' at {tried} Hz: {last_exc}", backoff)
+                if stop.wait(backoff):
+                    return
+                backoff = min(backoff * 2.0, 10.0)
+                continue
+
+            # The device forced a rate other than the configured one: persist the
+            # rate that actually works. _on_config_change restarts capture once
+            # and re-announces the rate to the phone, so close this probe stream
+            # and let the fresh worker own the pipeline.
+            if used_rate != cfg_rate:
+                self.note(f"'{dev['name']}' runs at {used_rate} Hz "
+                          f"(configured {cfg_rate} Hz) - switching")
+                self._close_stream(stream, p)
+                self.capture_error = None
+                self.cfg.update({"sample_rate": used_rate})
+                return
+
+            if self.capture_error is not None:
+                self.note("capture recovered")
+            self.capture_error = None
+            backoff = 1.0
+            codec = RATE_TO_CODEC.get(used_rate, 0)
+            self._streaming = True
+            self.note(f"capturing '{dev['name']}' @ {used_rate} Hz, {frame_ms} ms frames")
+
+            packer = threading.Thread(target=self._packetizer, args=(stop, codec),
+                                      daemon=True, name="wpaudio-packetize")
+            packer.start()
+            try:
+                while not stop.is_set():
+                    time.sleep(0.2)
+            except Exception as exc:
+                if not stop.is_set():
+                    self.note(f"audio loop stopped: {exc}")
+            finally:
+                stop.set()
+                packer.join(timeout=2.0)
+                self._streaming = False
+                self._close_stream(stream, p)
+            return
+
+    def _note_capture_error(self, msg, backoff):
+        """Record a capture failure and log it only when the reason changes, so
+        a persistently broken device cannot flood the log on every retry."""
+        if msg != self.capture_error:
+            self.note(f"CAPTURE FAILED: {msg} - retrying in {backoff:.0f}s")
+        self.capture_error = msg
+
+    @staticmethod
+    def _close_stream(stream, p):
+        """Tear down a capture stream and its PortAudio instance, ignoring errors."""
+        if stream is not None:
             try:
                 stream.stop_stream()
             except Exception:
                 pass
-            stream.close()
+            try:
+                stream.close()
+            except Exception:
+                pass
+        try:
             p.terminate()
+        except Exception:
+            pass
 
     def _packetizer(self, stop, codec):
         """Pop ring frames and send them as framed UDP datagrams.
@@ -677,7 +785,7 @@ class Host:
                 "bit_depth": 16,
                 "codec": RATE_TO_CODEC.get(cur, 0),
                 "frame_ms": int(self.cfg.get("frame_ms")),
-                "buffer_target_ms": 120,
+                "buffer_target_ms": 60,
             },
             "host_id": self.hostname,
             "resume_ok": resuming,
@@ -724,19 +832,16 @@ class Host:
     # ---------- dashboard ----------
 
     def status(self):
-        delta = self.packets - self.last_packets
-        self.last_packets = self.packets
-        pps = delta / TELEMETRY_INTERVAL
-        rate = int(self.cfg.get("sample_rate"))
-        frame_ms = int(self.cfg.get("frame_ms"))
-        frame_bytes = int(rate * frame_ms / 1000) * 2 * 2
-        bitrate_kbps = (delta * frame_bytes * 8) / (TELEMETRY_INTERVAL * 1000)
+        # Pure read. The streaming rate is computed and owned by telemetry();
+        # this method only reads the stored values, so the dashboard HTTP
+        # handler can poll it any time without stealing the telemetry delta.
         return {
             "hostname": self.hostname,
             "ip": self.local_ip,
             "device": getattr(self, "device_name", "-"),
-            "pps": pps,
-            "bitrate_kbps": bitrate_kbps,
+            "capture_error": self.capture_error,
+            "pps": self._rate_pps,
+            "bitrate_kbps": self._rate_bitrate_kbps,
             "latency_ms": self.latency_ms,
             "connected": self.connected,
             "client_addr": f"{self.client_addr[0]}:{self.client_addr[1]}" if self.client_addr else "",
@@ -828,8 +933,17 @@ class Host:
     # ---------- telemetry & run ----------
 
     def telemetry(self):
+        last = self.packets
         while True:
             time.sleep(TELEMETRY_INTERVAL)
+            now = self.packets
+            delta = now - last
+            last = now
+            rate = int(self.cfg.get("sample_rate"))
+            frame_ms = int(self.cfg.get("frame_ms"))
+            frame_bytes = int(rate * frame_ms / 1000) * 2 * 2
+            self._rate_pps = delta / TELEMETRY_INTERVAL
+            self._rate_bitrate_kbps = (delta * frame_bytes * 8) / (TELEMETRY_INTERVAL * 1000)
             s = self.status()
             latency = f"{s['latency_ms']:.1f}ms" if s["latency_ms"] else "n/a"
             print(f"[telemetry] device={s['device']} pps={s['pps']:.1f} "
@@ -886,7 +1000,7 @@ def _parse_json(raw):
 
 def list_devices():
     p = pyaudio.PyAudio()
-    print("WASAPI loopback devices (use --device-index <index>):")
+    print("WASAPI loopback devices (use --device-name <name> or --device-index <index>):")
     for dev in p.get_loopback_device_info_generator():
         print(f"  [{dev['index']}] {dev['name']}  default {int(dev['defaultSampleRate'])} Hz")
     p.terminate()
@@ -897,6 +1011,8 @@ def main():
     ap.add_argument("--sample-rate", type=int, default=None, help=f"one of {', '.join(map(str, SUPPORTED_RATES))}")
     ap.add_argument("--frame-ms", type=int, default=None, help="5, 10 or 20 ms frames")
     ap.add_argument("--device-index", type=int, default=None, help="loopback device index (see --list-devices)")
+    ap.add_argument("--device-name", default=None,
+                    help="loopback device name; stable across index reshuffles (see --list-devices)")
     ap.add_argument("--stream-port", type=int, default=STREAM_PORT)
     ap.add_argument("--control-port", type=int, default=CONTROL_PORT)
     ap.add_argument("--discovery-port", type=int, default=DISCOVERY_PORT)

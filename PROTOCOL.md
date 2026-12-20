@@ -72,7 +72,7 @@ Host → phone:
   "negotiated": {
     "sample_rate": 48000, "channels": 2, "bit_depth": 16,
     "codec": 0, "frame_ms": 10,
-    "buffer_target_ms": 120               // phone's suggested starting target
+    "buffer_target_ms": 60               // phone's suggested starting target
   },
   "host_id": "DESKTOP-ABC",
   "resume_ok": false,
