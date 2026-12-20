@@ -863,6 +863,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handlePairIntent(intent)
         // Keep the engine WebView attached to the window (1x1, invisible) so
         // the hidden YouTube Music page keeps rendering while the glass UI is
         // on top. The WebView itself lives in PlayerService/YtmEngine scope.
@@ -898,6 +899,31 @@ class MainActivity : ComponentActivity() {
             // the stream when the screen sleeps.
             BatteryPromptGate(link)
         }
+    }
+
+    /**
+     * QR pairing (PROTOCOL section 6): the PC dashboard renders a
+     * wpaudio://pair?proto=2&ip=...&cp=... deep link that stock camera apps
+     * open straight into the app. Prefill the host fields so the user only
+     * has to press Connect. The singleTop launch mode delivers repeat scans
+     * here instead of stacking activity instances.
+     */
+    private fun handlePairIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme != "wpaudio" || data.host != "pair") return
+        val ip = data.getQueryParameter("ip")?.takeIf { it.isNotBlank() } ?: return
+        val port = data.getQueryParameter("cp")?.toIntOrNull() ?: 9100
+        Toast.makeText(this, "Pairing with $ip — press Connect", Toast.LENGTH_LONG).show()
+        lifecycleScope.launch {
+            val current = readSettings(settingsDataStore)
+            updateSettings(settingsDataStore, current.copy(hostIp = ip, hostPort = port))
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePairIntent(intent)
     }
 
     override fun onDestroy() {

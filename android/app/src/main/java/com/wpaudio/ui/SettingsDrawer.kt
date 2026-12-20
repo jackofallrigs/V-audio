@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,6 +41,7 @@ import com.wpaudio.LinkSnapshot
 import com.wpaudio.LinkStatus
 import com.wpaudio.data.Settings
 import com.wpaudio.net.Discovery
+import com.wpaudio.net.NsdDiscovery
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -77,6 +79,14 @@ fun SettingsDrawer(
     var discovering by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableStateOf("source") }
     val connected = link.status == LinkStatus.CONNECTED
+
+    // mDNS (PROTOCOL section 6): browse _wpaudio._tcp while the drawer is open
+    // so hosts appear without typing an IP. Stopped when the drawer closes.
+    var mdnsHosts by remember { mutableStateOf<List<Discovery.HostInfo>>(emptyList()) }
+    DisposableEffect(ctx) {
+        val session = NsdDiscovery.browse(ctx) { hosts -> mdnsHosts = hosts }
+        onDispose { session?.stop() }
+    }
 
     // Dim scrim so the glass panel reads as a layer above the album-art backdrop.
     Box(
@@ -139,12 +149,16 @@ fun SettingsDrawer(
                     link = link,
                     connected = connected,
                     discovering = discovering,
+                    mdnsHosts = mdnsHosts,
+                    onSelectHost = { host -> onDiscover(listOf(host)) },
                     onDiscoverClick = {
                         discovering = true
                         scope.launch {
                             val hosts = withContext(Dispatchers.IO) { Discovery.discoverOnce() }
                             discovering = false
-                            onDiscover(hosts)
+                            // mDNS hosts first: they are the happy path; the
+                            // broadcast sweep fills in anything mDNS missed.
+                            onDiscover((mdnsHosts + hosts).distinctBy { it.ip })
                         }
                     },
                     onConnectClick = {
@@ -300,6 +314,8 @@ private fun ConnectionTab(
     link: LinkSnapshot,
     connected: Boolean,
     discovering: Boolean,
+    mdnsHosts: List<Discovery.HostInfo>,
+    onSelectHost: (Discovery.HostInfo) -> Unit,
     onDiscoverClick: () -> Unit,
     onConnectClick: () -> Unit,
     onSettingsChanged: (Settings) -> Unit
@@ -338,6 +354,39 @@ private fun ConnectionTab(
             fontSize = 12.sp,
             color = Color.White.copy(alpha = 0.62f)
         )
+        if (mdnsHosts.isNotEmpty()) {
+            Spacer(Modifier.height(14.dp))
+            TabCaption("Found on the network")
+            Spacer(Modifier.height(6.dp))
+            mdnsHosts.forEach { host ->
+                val shape = RoundedCornerShape(14.dp)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 3.dp)
+                        .clip(shape)
+                        .background(Brush.linearGradient(listOf(Color(0x22FFFFFF), Color(0x11FFFFFF))))
+                        .border(1.dp, Color(0x3DFFFFFF), shape)
+                        .clickable { onSelectHost(host) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = host.name.ifBlank { host.ip },
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${host.ip}:${host.controlPort}",
+                            fontSize = 12.sp,
+                            color = Color.White.copy(alpha = 0.62f)
+                        )
+                    }
+                }
+            }
+        }
         Spacer(Modifier.height(16.dp))
         TabCaption("Host")
         Spacer(Modifier.height(8.dp))
