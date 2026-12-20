@@ -1,0 +1,10 @@
+{
+  "device_index": 0,
+  "device_name": "",
+  "sample_rate": 48000,
+  "channels": 2,
+  "frame_ms": 10,
+  "host_gain_db": 0.0,
+  "send_when_idle": false,
+  "verbose": false
+}

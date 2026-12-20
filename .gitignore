@@ -32,6 +32,8 @@ android/*.log
 android/captures/
 
 # --- pc_host (wireless hub) ---
+# Machine-local runtime settings (device picks, gains); ship the example instead.
+pc_host/host_settings.json
 pc_host/__pycache__/
 pc_host/*.pyc
 pc_host/bridge.json
