@@ -27,9 +27,11 @@ the session from a browser you control:
 - **PC:** `scripts/import-login.js` reads the cookie jar of your installed browser
   (Brave/Chrome/Edge) and injects it into the app's session. Wired to a tray item and
   a settings button; runs automatically at startup.
-- **Phone:** export a session JSON from the PC side and drop it into the app's files
-  directory, or use *Settings → Import session from PC*. The app injects the cookies
-  into its WebView and reloads.
+- **Phone:** *Settings → Import session from PC* pulls the session straight from
+  the wireless hub — the host runs the same importer against this PC's browsers
+  and the V app's profile. The app injects the cookies into its WebView and
+  reloads. A manually dropped `session.json` still works as a fallback; set
+  `session_export: false` in `host_settings.json` to switch the pull off.
 
 Only ever import cookies from browsers you own. The importer reads your local cookie
 database; nothing is uploaded anywhere.

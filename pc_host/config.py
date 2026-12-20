@@ -29,6 +29,11 @@ DEFAULTS = {
     "host_gain_db": 0.0,      # applied by the PC before sending
     "send_when_idle": False,  # v2: PCM only flows to a connected phone (audit D-fix)
     "verbose": False,         # log every control/discovery message
+    # Sign-in bridge: let a paired phone pull this PC's YouTube/Google session
+    # cookies over the control channel ({"get":"session"}). The control channel
+    # is unauthenticated - every LAN device can already drive the host - so
+    # this follows the same trust model; switch it off on untrusted networks.
+    "session_export": True,
 }
 
 SUPPORTED_RATES = (44100, 48000)
@@ -163,7 +168,7 @@ def _coerce(key, raw):
         if value < GAIN_DB_MIN or value > GAIN_DB_MAX:
             raise ValueError(f"gain_db must be between {GAIN_DB_MIN} and {GAIN_DB_MAX}")
         return round(value, 1)
-    if key in ("send_when_idle", "verbose"):
+    if key in ("send_when_idle", "verbose", "session_export"):
         if isinstance(raw, str):
             return raw.strip().lower() in ("1", "true", "yes", "on")
         return bool(raw)

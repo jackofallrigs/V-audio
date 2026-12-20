@@ -7,5 +7,6 @@
   "frame_ms": 10,
   "host_gain_db": 0.0,
   "send_when_idle": false,
-  "verbose": false
+  "verbose": false,
+  "session_export": true
 }

@@ -70,6 +70,7 @@ import com.wpaudio.engine.BridgeCard
 import com.wpaudio.engine.PlayerService
 import com.wpaudio.engine.SessionState
 import com.wpaudio.engine.YtmEngine
+import com.wpaudio.net.SessionPull
 import com.wpaudio.ui.BottomNavBar
 import com.wpaudio.ui.DetailView
 import com.wpaudio.ui.GlassCard
@@ -83,7 +84,9 @@ import com.wpaudio.ui.QueueTab
 import com.wpaudio.ui.SearchTab
 import com.wpaudio.ui.SettingsDrawer
 import com.wpaudio.ui.Tab
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Google rejects sign-in inside embedded WebViews ("This browser or app may
@@ -446,13 +449,23 @@ fun MainActivityScreen(
                 launchSignInTab(ctx)
             },
             onImportSession = {
-                val n = YtmEngine.importSessionFromFile()
-                Toast.makeText(
-                    ctx,
-                    if (n > 0) "Imported $n session cookies — reloading YouTube Music"
-                    else "No session.json on this phone yet",
-                    Toast.LENGTH_LONG
-                ).show()
+                scope.launch {
+                    val message = withContext(Dispatchers.IO) {
+                        val pulled = SessionPull.pull(settings.hostIp, settings.hostPort)
+                        if (pulled.ok && pulled.json != null &&
+                            YtmEngine.saveSessionJson(pulled.json.toString())) {
+                            val n = YtmEngine.importSessionFromFile()
+                            if (n > 0) "Imported $n cookies from the PC — reloading YouTube Music"
+                            else "PC session arrived, but no cookie was usable"
+                        } else {
+                            // Fall back to a session.json placed on the phone by other means.
+                            val n = YtmEngine.importSessionFromFile()
+                            if (n > 0) "PC fetch failed (${pulled.error}) — used the local session.json ($n cookies)"
+                            else "PC fetch failed: ${pulled.error}"
+                        }
+                    }
+                    Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+                }
             },
             onClose = { settingsOpen = false }
         )

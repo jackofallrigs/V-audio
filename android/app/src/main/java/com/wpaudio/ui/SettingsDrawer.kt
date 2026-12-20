@@ -298,7 +298,7 @@ private fun SourceTab(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Google blocks sign-in inside apps, so this borrows the session exported from your PC.",
+                    text = "Google blocks sign-in inside apps, so this pulls the YouTube Music session off your PC over the wireless hub.",
                     fontSize = 11.sp,
                     color = Color.White.copy(alpha = 0.5f)
                 )

@@ -549,14 +549,23 @@ object YtmEngine {
     // Session import (the only engine sign-in path left)
     // ---------------------------------------------------------------------
 
+    /** Store a session payload fetched from the PC; [importSessionFromFile] injects it. */
+    fun saveSessionJson(raw: String): Boolean {
+        val dir = appContext?.getExternalFilesDir(null) ?: return false
+        return runCatching {
+            java.io.File(dir, "session.json").writeText(raw)
+        }.isSuccess
+    }
+
     /**
      * Google refuses sign-in inside embedded browsers ("This browser or app
      * may not be secure") — the same wall the desktop app hit, which it solved
      * with scripts/import-login.js: lift the session out of a real browser
-     * instead of building one inside the app. Android port: the PC tool drops
-     * the extracted cookies into this app's external files dir as
-     * session.json; we inject every cookie into the WebView cookie manager and
-     * reload YouTube Music so the page picks the session up.
+     * instead of building one inside the app. Android port: the phone pulls
+     * that payload from the PC hub over the control channel (net/SessionPull)
+     * and stores it here as session.json — a manually copied file works too;
+     * we inject every cookie into the WebView cookie manager and reload
+     * YouTube Music so the page picks the session up.
      * Returns the number of cookies injected (0 when no usable file).
      */
     fun importSessionFromFile(): Int {

@@ -116,6 +116,7 @@ compat). Every message carries the sender's monotonic time where noted.
 | `vstate` | H→P | on change | V desktop bridge state (unchanged) |
 | `transport` | P→H | on tap | v1 transport command (unchanged) |
 | `cmd` / `cmd_ack` | P→H / H→P | on tap | v1 navigation command (unchanged) |
+| `get` session | P→H | on tap | one-shot sign-in bridge: host lifts YouTube/Google cookies off the PC and replies `{"session":{"ok":bool,"cookies":[…],"browser":…,"source":…}}` on the same socket |
 | `disconnect` | P→H | on close | v1 semantics |
 
 Liveness contract: each side declares the peer dead after **2.5× the
@@ -124,6 +125,15 @@ heartbeat interval without a heartbeat AND without pong** (≈5 s for 1 Hz hb /
 reconnect backoff (1 s, 2 s, 4 s, 8 s, cap 15 s) **iff** `auto_reconnect` is on,
 and reports `reconnecting` state in its UI; host expires `client_addr` and
 stops unicasting. This is the fix for audit bugs C1/C2.
+
+Sign-in bridge: `{"get":"session"}` makes the host run `scripts/import-login.js`
+(the desktop app's cookie extractor) against the installed browsers and the V
+app's own profile, then return the cookies for the phone's WebView to inject —
+Google refuses sign-in inside embedded browsers, so the session is borrowed
+from a browser, never built in-app. A source only counts when the payload
+carries real auth cookies (LOGIN_INFO/SAPISID/…). The control channel is
+unauthenticated; this export follows the same trusted-LAN model as every other
+control message, and `session_export: false` in host settings turns it off.
 
 ## 4. Phone receive chain (contract for the implementation)
 

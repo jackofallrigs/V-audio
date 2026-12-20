@@ -31,6 +31,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -64,6 +65,18 @@ INSTANCE_LOCK_PORT = 47931
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "host_settings.json")
+
+# Sign-in bridge: scripts/import-login.js lifts YouTube/Google cookies out of
+# the PC's browsers (or the V desktop app's own profile) and a phone pulls them
+# over the control channel with {"get":"session"} (PROTOCOL.md section 2). A
+# source only counts when the payload actually carries one of these auth
+# cookies - a stray VISITOR_INFO alone would leave the phone "signed in" to
+# nothing. Mirrors AUTH_COOKIE_NAMES in youtube-storm/src/main.ts.
+AUTH_COOKIE_NAMES = frozenset({
+    "LOGIN_INFO", "__Secure-LOGIN_INFO", "SAPISID", "__Secure-1PSID",
+    "__Secure-1PSIDTS", "__Secure-3PSID", "SSID", "HSID", "APISID",
+})
+IMPORTER_TIMEOUT_S = 40
 
 
 def get_local_ip():
@@ -767,6 +780,13 @@ class Host:
                         st = self.now_playing.state or {}
                         payload = {"art": {"art_id": st.get("art_id", ""),
                                            "art_b64": st.get("art_b64", "")}}
+                    elif what == "session":
+                        t0 = time.time()
+                        payload = {"session": self._export_session()}
+                        s = payload["session"]
+                        self.note(f"session export: {'ok' if s.get('ok') else s.get('error', 'failed')}"
+                                  f" (source={s.get('source', '-')}, "
+                                  f"{len(s.get('cookies') or [])} cookies, {time.time() - t0:.1f}s)")
                     else:
                         payload = {"settings": self.cfg.snapshot()}
                     with send_lock:
@@ -839,6 +859,89 @@ class Host:
                 conn.close()
             except OSError:
                 pass
+
+    # ---------- sign-in bridge: session export for phones (PROTOCOL.md section 2) ----------
+
+    def _find_importer(self):
+        """Locate scripts/import-login.js: repo checkout first, packaged app second."""
+        candidates = [
+            os.path.join(HERE, "..", "youtube-storm", "scripts", "import-login.js"),
+            # Packaged V app: pc_host ships under resources/ next to resources/scripts.
+            os.path.join(HERE, "..", "scripts", "import-login.js"),
+            os.path.join(HERE, "scripts", "import-login.js"),
+        ]
+        for cand in candidates:
+            if os.path.exists(cand):
+                return os.path.abspath(cand)
+        return None
+
+    def _run_importer(self, script, extra_args=()):
+        """One importer run; returns the script's JSON verdict or an error dict.
+
+        The script is the same one the desktop app uses to lift cookies out of
+        a real browser - Google refuses sign-in inside embedded WebViews, so
+        the session has to be borrowed from a browser that can complete the
+        flow, never built inside the phone's WebView.
+        """
+        cmd = ["node", script] + list(extra_args)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console flash under pythonw
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=IMPORTER_TIMEOUT_S, creationflags=flags)
+        except FileNotFoundError:
+            return {"ok": False, "error": "node-missing",
+                    "detail": "Node.js is required to read the browser cookie stores"}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "importer-timeout",
+                    "detail": f"importer did not finish within {IMPORTER_TIMEOUT_S}s"}
+        except OSError as exc:
+            return {"ok": False, "error": "importer-failed", "detail": str(exc)}
+        try:
+            result = json.loads((proc.stdout or "").strip())
+            return result if isinstance(result, dict) else {"ok": False, "error": "bad-output"}
+        except ValueError:
+            return {"ok": False, "error": "bad-output",
+                    "detail": (proc.stderr or proc.stdout or "")[-200:]}
+
+    def _export_session(self):
+        """Answer {"get":"session"}: lift a YouTube/Google session off this PC.
+
+        Tries the installed browsers first (the freshest daily-driver session),
+        then the V desktop app's own profile. A source only wins when the
+        payload actually carries auth cookies (LOGIN_INFO/SAPISID/...); stray
+        tracking cookies alone would leave the phone signed in to nothing.
+        """
+        if not self.cfg.get("session_export"):
+            return {"ok": False, "error": "disabled",
+                    "detail": "session export is turned off (session_export in host settings)"}
+        script = self._find_importer()
+        if not script:
+            return {"ok": False, "error": "importer-missing",
+                    "detail": "scripts/import-login.js not found next to pc_host"}
+        profile = os.path.join(os.environ.get("APPDATA", ""), "V")
+        attempts = [((), "browsers")]
+        if os.path.isdir(profile):
+            attempts.append(((f"--profile={profile}",), "v-app"))
+        best = None
+        for extra, label in attempts:
+            result = self._run_importer(script, extra)
+            if not result.get("ok"):
+                continue
+            result["source"] = label
+            cookies = result.get("cookies") or []
+            if any(c.get("name") in AUTH_COOKIE_NAMES for c in cookies):
+                return result
+            if best is None:
+                best = result
+        if best is not None:
+            best["ok"] = False
+            best["error"] = "no-auth-cookies"
+            best["detail"] = ("found YouTube cookies but no sign-in cookies "
+                              "(LOGIN_INFO/SAPISID/...); sign in to music.youtube.com "
+                              "in a browser on this PC first")
+            return best
+        return {"ok": False, "error": "not-logged-in",
+                "detail": "no YouTube Music session in any browser or the V app on this PC"}
 
     # ---------- v2 protocol (PROTOCOL.md) ----------
 
