@@ -16,98 +16,97 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wpaudio.dsp.ChannelMode
 import com.wpaudio.data.Settings
 
 /**
- * Settings card (glass panel).
- * All preferences persist via DataStore and are picked up on the next connect.
+ * Categorized settings panels, one per settings-drawer tab.
+ *
+ * Phase 5 split the former flat "Wi-Fi & Network" / "Audio & Channels" card into
+ * focused category composables so the drawer can present Source / Connection /
+ * Audio / Appearance as tabs. Every control here persists via DataStore and is
+ * picked up on the next connect — no setting was removed, only regrouped.
  */
-@Composable
-fun SettingsScreen(
-    settings: Settings,
-    onSettingsChanged: (Settings) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    GlassCard(modifier = modifier) {
-        Column(
-            modifier = Modifier.padding(4.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // Wi-Fi & Network Settings
-            SectionTitle("Wi-Fi & Network")
-            Text("Host IP", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
-            GlassField(
-                value = settings.hostIp,
-                placeholder = "192.168.1.20",
-                onValueChange = { v -> onSettingsChanged(settings.copy(hostIp = v.trim())) }
-            )
-            Text("Host Port (TCP control)", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
-            GlassField(
-                value = settings.hostPort.toString(),
-                placeholder = "9100",
-                onValueChange = { v -> onSettingsChanged(settings.copy(hostPort = v.filter { it.isDigit() }.toIntOrNull() ?: settings.hostPort)) }
-            )
-            Text("Buffer / Delay: ${settings.jitterMs} ms", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
-            Slider(
-                value = settings.jitterMs.toFloat(),
-                onValueChange = { v -> onSettingsChanged(settings.copy(jitterMs = v.toInt())) },
-                valueRange = 20f..1000f,
-                steps = 48
-            )
-            Text(
-                "More buffer = fewer dropouts, more lag behind the PC.",
-                fontSize = 11.sp,
-                color = Color.White.copy(alpha = 0.45f)
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("Auto-Reconnect", fontSize = 13.sp, color = Color.White)
-                Switch(checked = settings.autoReconnect, onCheckedChange = { v ->
-                    onSettingsChanged(settings.copy(autoReconnect = v))
-                })
-            }
 
-            // Audio & Channel Settings
-            SectionTitle("Audio & Channels")
-            Text("Channel Routing", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                ChannelMode.entries.forEach { mode ->
-                    Pill(
-                        text = mode.key.replaceFirstChar { it.uppercase() },
-                        selected = settings.routing == mode.key,
-                        onClick = { onSettingsChanged(settings.copy(routing = mode.key)) }
-                    )
-                }
-            }
-            Text("Sample Rate", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(44100, 48000).forEach { rate ->
-                    Pill(
-                        text = if (rate == 44100) "44.1 kHz" else "48 kHz",
-                        selected = settings.sampleRate == rate,
-                        onClick = { onSettingsChanged(settings.copy(sampleRate = rate)) }
-                    )
-                }
-            }
-            Text("Gain Boost: %+.1f dB".format(settings.gainDb), fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
-            Slider(
-                value = settings.gainDb,
-                onValueChange = { v -> onSettingsChanged(settings.copy(gainDb = v)) },
-                valueRange = 0f..12f
-            )
+/** Connection category: how the phone reaches the PC host. */
+@Composable
+fun ConnectionSettings(
+    settings: Settings,
+    onSettingsChanged: (Settings) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Host IP", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
+        GlassField(
+            value = settings.hostIp,
+            placeholder = "192.168.1.20",
+            onValueChange = { v -> onSettingsChanged(settings.copy(hostIp = v.trim())) }
+        )
+        Text("Host Port (TCP control)", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
+        GlassField(
+            value = settings.hostPort.toString(),
+            placeholder = "9100",
+            onValueChange = { v -> onSettingsChanged(settings.copy(hostPort = v.filter { it.isDigit() }.toIntOrNull() ?: settings.hostPort)) }
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Auto-Reconnect", fontSize = 13.sp, color = Color.White)
+            Switch(checked = settings.autoReconnect, onCheckedChange = { v ->
+                onSettingsChanged(settings.copy(autoReconnect = v))
+            })
         }
     }
 }
 
+/** Audio category: buffer/latency, channel routing, sample rate and gain. */
 @Composable
-private fun SectionTitle(text: String) {
-    Text(text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+fun AudioSettings(
+    settings: Settings,
+    onSettingsChanged: (Settings) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Buffer / Delay: ${settings.jitterMs} ms", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
+        Slider(
+            value = settings.jitterMs.toFloat(),
+            onValueChange = { v -> onSettingsChanged(settings.copy(jitterMs = v.toInt())) },
+            valueRange = 20f..1000f,
+            steps = 48
+        )
+        Text(
+            "More buffer = fewer dropouts, more lag behind the PC.",
+            fontSize = 11.sp,
+            color = Color.White.copy(alpha = 0.45f)
+        )
+        Text("Channel Routing", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            ChannelMode.entries.forEach { mode ->
+                Pill(
+                    text = mode.key.replaceFirstChar { it.uppercase() },
+                    selected = settings.routing == mode.key,
+                    onClick = { onSettingsChanged(settings.copy(routing = mode.key)) }
+                )
+            }
+        }
+        Text("Sample Rate", fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(44100, 48000).forEach { rate ->
+                Pill(
+                    text = if (rate == 44100) "44.1 kHz" else "48 kHz",
+                    selected = settings.sampleRate == rate,
+                    onClick = { onSettingsChanged(settings.copy(sampleRate = rate)) }
+                )
+            }
+        }
+        Text("Gain Boost: %+.1f dB".format(settings.gainDb), fontSize = 12.sp, color = Color.White.copy(alpha = 0.7f))
+        Slider(
+            value = settings.gainDb,
+            onValueChange = { v -> onSettingsChanged(settings.copy(gainDb = v)) },
+            valueRange = 0f..12f
+        )
+    }
 }
 
 @Composable

@@ -455,7 +455,6 @@ fun MainActivityScreen(
         SettingsDrawer(
             settings = settings,
             link = link,
-            track = track,
             onSettingsChanged = onSettingsChanged,
             ctx = ctx,
             scope = scope,

@@ -38,7 +38,6 @@ import androidx.core.content.ContextCompat
 import com.wpaudio.AudioStreamService
 import com.wpaudio.LinkSnapshot
 import com.wpaudio.LinkStatus
-import com.wpaudio.Track
 import com.wpaudio.data.Settings
 import com.wpaudio.net.Discovery
 import kotlinx.coroutines.CoroutineScope
@@ -47,15 +46,24 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Glassmorphic settings drawer: every connection control lives here — Connect /
- * Disconnect, PC discovery, and the full preferences panel — so the main screen
- * stays decluttered behind the album-art backdrop.
+ * Glassmorphic settings drawer, now organized as categorized tabs (Phase 5):
+ * Source / Connection / Audio / Appearance. Every control that existed in the
+ * old flat panel is preserved — it is simply grouped so each tab stays focused
+ * and fits without scrolling. Connect / Disconnect and PC discovery live on the
+ * Connection tab alongside the host IP / port / auto-reconnect preferences.
  */
+
+private val SettingsTabs = listOf(
+    "source" to "Source",
+    "connection" to "Connection",
+    "audio" to "Audio",
+    "appearance" to "Appearance"
+)
+
 @Composable
 fun SettingsDrawer(
     settings: Settings,
     link: LinkSnapshot,
-    track: Track,
     onSettingsChanged: (Settings) -> Unit,
     ctx: Context,
     scope: CoroutineScope,
@@ -67,6 +75,7 @@ fun SettingsDrawer(
     onClose: () -> Unit
 ) {
     var discovering by remember { mutableStateOf(false) }
+    var selectedTab by remember { mutableStateOf("source") }
     val connected = link.status == LinkStatus.CONNECTED
 
     // Dim scrim so the glass panel reads as a layer above the album-art backdrop.
@@ -113,185 +122,279 @@ fun SettingsDrawer(
             }
             Spacer(Modifier.height(12.dp))
 
-            // Source mode: play locally on this phone (hidden YouTube Music
-            // engine) or stream from the PC over Wi-Fi.
-            Text(
-                text = "Source",
-                fontSize = 12.sp,
-                color = Color.White.copy(alpha = 0.62f)
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ModePill(
-                    label = "This phone",
-                    selected = settings.sourceMode == "local"
-                ) {
-                    onSettingsChanged(settings.copy(sourceMode = "local"))
-                }
-                ModePill(
-                    label = "PC",
-                    selected = settings.sourceMode != "local"
-                ) {
-                    onSettingsChanged(settings.copy(sourceMode = "pc"))
-                }
-            }
-            Spacer(Modifier.height(14.dp))
+            // Categorized tab bar: Source / Connection / Audio / Appearance.
+            SettingsTabBar(selected = selectedTab, onSelect = { selectedTab = it })
+            Spacer(Modifier.height(16.dp))
 
-            // YouTube Music account (local engine only): a sign-in entry point
-            // that always exists, independent of the session probe.
-            if (settings.sourceMode == "local" && onSignIn != null) {
-                Text(
-                    text = "YouTube Music account",
-                    fontSize = 12.sp,
-                    color = Color.White.copy(alpha = 0.62f)
+            when (selectedTab) {
+                "source" -> SourceTab(
+                    settings = settings,
+                    onSettingsChanged = onSettingsChanged,
+                    sessionLabel = sessionLabel,
+                    onSignIn = onSignIn,
+                    onImportSession = onImportSession
                 )
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = sessionLabel.ifBlank { "Unknown sign-in state" },
-                        fontSize = 12.sp,
-                        color = Color.White.copy(alpha = 0.7f),
-                        modifier = Modifier.weight(1f)
-                    )
-                    GlassActionButton(
-                        modifier = Modifier.weight(1f),
-                        label = "Sign in / account",
-                        enabled = true,
-                        accent = Color(0x33FF007F)
-                    ) {
-                        onSignIn()
-                    }
-                }
-                if (onImportSession != null) {
-                    Spacer(Modifier.height(8.dp))
-                    GlassActionButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        label = "Import session from PC",
-                        enabled = true,
-                        accent = Color(0x339D00FF)
-                    ) {
-                        onImportSession()
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Google blocks sign-in inside apps, so this borrows the session exported from your PC.",
-                        fontSize = 11.sp,
-                        color = Color.White.copy(alpha = 0.5f)
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
+                "connection" -> ConnectionTab(
+                    settings = settings,
+                    link = link,
+                    connected = connected,
+                    discovering = discovering,
+                    onDiscoverClick = {
+                        discovering = true
+                        scope.launch {
+                            val hosts = withContext(Dispatchers.IO) { Discovery.discoverOnce() }
+                            discovering = false
+                            onDiscover(hosts)
+                        }
+                    },
+                    onConnectClick = {
+                        if (connected) {
+                            ctx.stopService(Intent(ctx, AudioStreamService::class.java))
+                        } else {
+                            // The service reads settings from DataStore, so persist
+                            // first, then hand it the start command.
+                            scope.launch {
+                                ContextCompat.startForegroundService(
+                                    ctx, Intent(ctx, AudioStreamService::class.java)
+                                )
+                            }
+                        }
+                    },
+                    onSettingsChanged = onSettingsChanged
+                )
+                "audio" -> AudioSettings(settings = settings, onSettingsChanged = onSettingsChanged)
+                "appearance" -> AppearanceTab(
+                    settings = settings,
+                    onSettingsChanged = onSettingsChanged,
+                    onPickBackground = onPickBackground
+                )
             }
+        }
+    }
+}
 
-            // Backgrounds (the desktop app's backgrounds feature, phone form):
-            // dynamic album art, a gallery image, or flat dark.
-            Text(
-                text = "Backgrounds",
-                fontSize = 12.sp,
-                color = Color.White.copy(alpha = 0.62f)
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModePill(
-                    label = "Album art",
-                    selected = settings.backgroundMode == "art"
-                ) {
-                    onSettingsChanged(settings.copy(backgroundMode = "art"))
-                }
-                ModePill(
-                    label = "Custom image",
-                    selected = settings.backgroundMode == "custom"
-                ) {
-                    onSettingsChanged(settings.copy(backgroundMode = "custom"))
-                }
-                ModePill(
-                    label = "None",
-                    selected = settings.backgroundMode == "none"
-                ) {
-                    onSettingsChanged(settings.copy(backgroundMode = "none"))
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (settings.customBackgroundUri.isNotBlank()) {
-                    coil.compose.AsyncImage(
-                        model = settings.customBackgroundUri,
-                        contentDescription = "Custom background",
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
+/** Segmented pill tab bar for the settings categories. */
+@Composable
+private fun SettingsTabBar(selected: String, onSelect: (String) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        SettingsTabs.forEach { (key, label) ->
+            val isSel = selected == key
+            val shape = RoundedCornerShape(50)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(shape)
+                    .background(
+                        if (isSel)
+                            Brush.linearGradient(listOf(Color(0x66FF007F), Color(0x339D00FF)))
+                        else
+                            Brush.linearGradient(listOf(Color(0x22FFFFFF), Color(0x11FFFFFF)))
                     )
-                    Spacer(Modifier.width(10.dp))
-                }
+                    .border(1.dp, if (isSel) Color(0x99FF007F) else Color(0x3DFFFFFF), shape)
+                    .clickable { onSelect(key) }
+                    .padding(vertical = 9.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isSel) Color.White else Color.White.copy(alpha = 0.7f)
+                )
+            }
+        }
+    }
+}
+
+/** Small section caption used inside a tab. */
+@Composable
+private fun TabCaption(text: String) {
+    Text(
+        text = text,
+        fontSize = 12.sp,
+        color = Color.White.copy(alpha = 0.62f)
+    )
+}
+
+/** Source tab: where the music comes from + the local YouTube Music account. */
+@Composable
+private fun SourceTab(
+    settings: Settings,
+    onSettingsChanged: (Settings) -> Unit,
+    sessionLabel: String,
+    onSignIn: (() -> Unit)?,
+    onImportSession: (() -> Unit)?
+) {
+    Column {
+        TabCaption("Play from")
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ModePill(
+                label = "This phone",
+                selected = settings.sourceMode == "local"
+            ) {
+                onSettingsChanged(settings.copy(sourceMode = "local"))
+            }
+            ModePill(
+                label = "PC",
+                selected = settings.sourceMode != "local"
+            ) {
+                onSettingsChanged(settings.copy(sourceMode = "pc"))
+            }
+        }
+
+        // YouTube Music account (local engine only): a sign-in entry point that
+        // always exists, independent of the session probe.
+        if (settings.sourceMode == "local" && onSignIn != null) {
+            Spacer(Modifier.height(16.dp))
+            TabCaption("YouTube Music account")
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = sessionLabel.ifBlank { "Unknown sign-in state" },
+                    fontSize = 12.sp,
+                    color = Color.White.copy(alpha = 0.7f),
+                    modifier = Modifier.weight(1f)
+                )
                 GlassActionButton(
                     modifier = Modifier.weight(1f),
-                    label = if (settings.customBackgroundUri.isBlank()) "Pick an image" else "Change image",
+                    label = "Sign in / account",
+                    enabled = true,
+                    accent = Color(0x33FF007F)
+                ) {
+                    onSignIn()
+                }
+            }
+            if (onImportSession != null) {
+                Spacer(Modifier.height(8.dp))
+                GlassActionButton(
+                    modifier = Modifier.fillMaxWidth(),
+                    label = "Import session from PC",
                     enabled = true,
                     accent = Color(0x339D00FF)
                 ) {
-                    onPickBackground()
+                    onImportSession()
                 }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Google blocks sign-in inside apps, so this borrows the session exported from your PC.",
+                    fontSize = 11.sp,
+                    color = Color.White.copy(alpha = 0.5f)
+                )
             }
-            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
 
-            // Connection controls: discover the PC, then connect or disconnect.
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+/** Connection tab: discover / connect, live status, and host preferences. */
+@Composable
+private fun ConnectionTab(
+    settings: Settings,
+    link: LinkSnapshot,
+    connected: Boolean,
+    discovering: Boolean,
+    onDiscoverClick: () -> Unit,
+    onConnectClick: () -> Unit,
+    onSettingsChanged: (Settings) -> Unit
+) {
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            GlassActionButton(
+                modifier = Modifier.weight(1f),
+                label = if (discovering) "Searching…" else "Discover PC",
+                enabled = !discovering && !connected,
+                accent = Color(0x339D00FF)
             ) {
-                GlassActionButton(
-                    modifier = Modifier.weight(1f),
-                    label = if (discovering) "Searching…" else "Discover PC",
-                    enabled = !discovering && !connected,
-                    accent = Color(0x339D00FF)
-                ) {
-                    discovering = true
-                    scope.launch {
-                        val hosts = withContext(Dispatchers.IO) { Discovery.discoverOnce() }
-                        discovering = false
-                        onDiscover(hosts)
-                    }
-                }
-                GlassActionButton(
-                    modifier = Modifier.weight(1f),
-                    label = if (connected) "Disconnect" else "Connect",
-                    enabled = connected || settings.hostIp.isNotBlank(),
-                    accent = if (connected) Color(0x33F87171) else Color(0x33FF007F)
-                ) {
-                    if (connected) {
-                        ctx.stopService(Intent(ctx, AudioStreamService::class.java))
-                    } else {
-                        // The service reads settings from DataStore, so persist
-                        // first, then hand it the start command.
-                        scope.launch {
-                            // Settings are already saved by the caller on change;
-                            // give DataStore a beat, then start the stream.
-                            ContextCompat.startForegroundService(
-                                ctx, Intent(ctx, AudioStreamService::class.java)
-                            )
-                        }
-                    }
-                }
+                onDiscoverClick()
             }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = when {
-                    connected -> "Streaming from ${link.hostIp}:${link.hostPort}"
-                    link.status == LinkStatus.CONNECTING -> "Handshaking with ${link.hostIp}…"
-                    link.lastError.isNotBlank() -> link.lastError
-                    settings.hostIp.isBlank() -> "Discover the PC or enter its IP below"
-                    else -> "Ready to connect to ${settings.hostIp}:${settings.hostPort}"
-                },
-                fontSize = 12.sp,
-                color = Color.White.copy(alpha = 0.62f)
-            )
-            Spacer(Modifier.height(14.dp))
+            GlassActionButton(
+                modifier = Modifier.weight(1f),
+                label = if (connected) "Disconnect" else "Connect",
+                enabled = connected || settings.hostIp.isNotBlank(),
+                accent = if (connected) Color(0x33F87171) else Color(0x33FF007F)
+            ) {
+                onConnectClick()
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = when {
+                connected -> "Streaming from ${link.hostIp}:${link.hostPort}"
+                link.status == LinkStatus.CONNECTING -> "Handshaking with ${link.hostIp}…"
+                link.lastError.isNotBlank() -> link.lastError
+                settings.hostIp.isBlank() -> "Discover the PC or enter its IP below"
+                else -> "Ready to connect to ${settings.hostIp}:${settings.hostPort}"
+            },
+            fontSize = 12.sp,
+            color = Color.White.copy(alpha = 0.62f)
+        )
+        Spacer(Modifier.height(16.dp))
+        TabCaption("Host")
+        Spacer(Modifier.height(8.dp))
+        ConnectionSettings(settings = settings, onSettingsChanged = onSettingsChanged)
+    }
+}
 
-            // The full preferences panel (network, buffer, routing, sample rate, gain).
-            SettingsScreen(settings = settings, onSettingsChanged = onSettingsChanged)
+/** Appearance tab: the app-wide backdrop (album art / custom image / none). */
+@Composable
+private fun AppearanceTab(
+    settings: Settings,
+    onSettingsChanged: (Settings) -> Unit,
+    onPickBackground: () -> Unit
+) {
+    Column {
+        TabCaption("Background")
+        Spacer(Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ModePill(
+                label = "Album art",
+                selected = settings.backgroundMode == "art"
+            ) {
+                onSettingsChanged(settings.copy(backgroundMode = "art"))
+            }
+            ModePill(
+                label = "Custom image",
+                selected = settings.backgroundMode == "custom"
+            ) {
+                onSettingsChanged(settings.copy(backgroundMode = "custom"))
+            }
+            ModePill(
+                label = "None",
+                selected = settings.backgroundMode == "none"
+            ) {
+                onSettingsChanged(settings.copy(backgroundMode = "none"))
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (settings.customBackgroundUri.isNotBlank()) {
+                coil.compose.AsyncImage(
+                    model = settings.customBackgroundUri,
+                    contentDescription = "Custom background",
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+                Spacer(Modifier.width(10.dp))
+            }
+            GlassActionButton(
+                modifier = Modifier.weight(1f),
+                label = if (settings.customBackgroundUri.isBlank()) "Pick an image" else "Change image",
+                enabled = true,
+                accent = Color(0x339D00FF)
+            ) {
+                onPickBackground()
+            }
         }
     }
 }
