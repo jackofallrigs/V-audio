@@ -7,32 +7,47 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.PlaybackParams
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import com.wpaudio.audio.ClockPi
+import com.wpaudio.audio.DspPass
+import com.wpaudio.audio.JitterBuffer
 import com.wpaudio.data.readSettings
 import com.wpaudio.data.settingsDataStore
 import com.wpaudio.dsp.ChannelMode
-import com.wpaudio.dsp.applyGain
-import com.wpaudio.dsp.routeFrames
 import com.wpaudio.net.StreamClient
 import kotlinx.coroutines.runBlocking
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import kotlin.math.min
 
 /**
- * Foreground media-playback service: receives 16-bit PCM over UDP from the PC host,
- * applies channel routing + gain, and plays it through AudioTrack.
+ * Foreground media-playback service for the v2 stream (PROTOCOL.md §4).
+ *
+ * Playback chain per session:
+ *   UDP rx thread  -> JitterBuffer (reorder + PLC + adaptive depth)
+ *   play thread    -> DspPass (routing + one ramped gain scalar) -> AudioTrack
+ *   watch thread   -> host heartbeat liveness, phb telemetry, time sync
+ *   clock control  -> ClockPi nudges playback speed ±0.5% to hold buffer level
+ *
+ * The whole session sits in a reconnect loop: a host rate/device change
+ * (stream_event), a dead heartbeat, or a dropped socket ends the session and
+ * re-handshakes with the session id, so recovery is automatic when the user
+ * left "auto reconnect" on.
  */
 class AudioStreamService : Service() {
 
@@ -42,10 +57,16 @@ class AudioStreamService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var client: StreamClient? = null
-    private val bufferQueue = LinkedBlockingQueue<ByteArray>()
     private val threads = mutableListOf<Thread>()
 
+    /** Outer loop alive (service wants a stream). */
     @Volatile private var streaming = false
+    /** Inner session alive; flipped by any worker that must end it. */
+    @Volatile private var sessionAlive = false
+    /** Set by stream_event / watchdog; the session loop re-handshakes. */
+    @Volatile private var sessionEnded = false
+    /** Session id of the last good connection, for resume. */
+    private var lastSessionId: String? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -57,7 +78,10 @@ class AudioStreamService : Service() {
         val routing: String,
         val jitterMs: Int,
         val gainDb: Float,
+        val autoReconnect: Boolean,
     )
+
+    private enum class SessionOutcome { STOP, RECONNECT }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -82,6 +106,7 @@ class AudioStreamService : Service() {
         val req = StartRequest(
             settings.hostIp, settings.hostPort, settings.sampleRate,
             settings.routing, settings.jitterMs, settings.gainDb,
+            settings.autoReconnect,
         )
         Thread { startStream(req) }.apply { name = "wpaudio-start" }.start()
         return START_STICKY
@@ -108,16 +133,68 @@ class AudioStreamService : Service() {
         // beat to finish releasing the UDP port before we rebind it.
         releaseSession()
         Thread.sleep(400)
+        streaming = true
+        acquireLocks()
 
-        // Control handshake first so a dead host never leaves us half-started.
-        // A transient Wi-Fi blip or a host that is still coming up should not end
-        // the session, so retry with backoff before giving up.
-        var streamClient: StreamClient? = null
+        var backoffMs = 1000L
+        while (streaming) {
+            // Control handshake first so a dead host never leaves us half-started.
+            // A transient Wi-Fi blip or a host that is still coming up should not end
+            // the session, so retry with backoff before giving up.
+            val streamClient = doHandshake(req)
+            if (streamClient == null) {
+                if (!req.autoReconnect) {
+                    val reason = "Handshake failed - check the PC host is running"
+                    ConnectionState.failed(req.hostIp, req.hostPort, reason)
+                    toastOnMain(reason)
+                    stopSelf()
+                    return
+                }
+                // Auto-reconnect: keep trying forever (capped backoff) while the
+                // service lives; Disconnect stops the outer loop.
+                ConnectionState.connecting(req.hostIp, req.hostPort)
+                Log.w(TAG, "reconnect: retrying in ${backoffMs}ms")
+                Thread.sleep(backoffMs)
+                backoffMs = min(backoffMs * 2, 30_000L)
+                continue
+            }
+            backoffMs = 1000L
+            client = streamClient
+            lastSessionId = streamClient.sessionId.ifBlank { lastSessionId }
+            ConnectionState.connected(req.hostIp, req.hostPort)
+            NowPlayingState.transport = { action -> streamClient.transport(action) }
+            // Phone -> PC navigation commands (open a playlist/row, go home).
+            NowPlayingState.sendCommand = { action, href -> streamClient.sendCmd(action, href) }
+            // Host volume authority -> ramped scalar in the DSP pass.
+            streamClient.onVolume = { scalar -> dspPass?.setTargetScalar(scalar) }
+            // Host changed rate/device/frame size: rebuild the whole chain.
+            streamClient.onStreamEvent = { _, _ -> sessionEnded = true; sessionAlive = false }
+
+            val outcome = runSession(req, streamClient)
+            runCatching { streamClient.disconnect() }
+            client = null
+            if (outcome == SessionOutcome.STOP || !streaming) return
+            // RECONNECT: loop around and re-handshake (with resume id).
+            if (!req.autoReconnect) {
+                ConnectionState.failed(req.hostIp, req.hostPort, "Stream dropped")
+                toastOnMain("Stream dropped - auto reconnect is off")
+                stopSelf()
+                return
+            }
+            ConnectionState.connecting(req.hostIp, req.hostPort)
+        }
+    }
+
+    /** HANDSHAKE_ATTEMPTS tries with 1/2/4 s backoff; null when all fail. */
+    private fun doHandshake(req: StartRequest): StreamClient? {
         var lastBindError: Exception? = null
         for (attempt in 0 until HANDSHAKE_ATTEMPTS) {
             if (!streaming && attempt > 0) break
             val candidate = try {
-                StreamClient(req.hostIp, req.hostPort, STREAM_LISTEN_PORT, req.sampleRate).apply {
+                StreamClient(
+                    req.hostIp, req.hostPort, STREAM_LISTEN_PORT, req.sampleRate,
+                    resumeSessionId = lastSessionId,
+                ).apply {
                     // Must be set before handshake(): the host pushes the current
                     // track in the same burst as the handshake ack.
                     onTrack = { frame -> NowPlayingState.update(frame) }
@@ -129,8 +206,7 @@ class AudioStreamService : Service() {
                 null
             }
             if (candidate != null && candidate.handshake()) {
-                streamClient = candidate
-                break
+                return candidate
             }
             runCatching { candidate?.disconnect() }
             if (attempt < HANDSHAKE_ATTEMPTS - 1) {
@@ -139,165 +215,211 @@ class AudioStreamService : Service() {
                 Thread.sleep(delayMs)
             }
         }
-        if (streamClient == null) {
-            lastBindError?.let { Log.e(TAG, "could not open audio port $STREAM_LISTEN_PORT", it) }
-            Log.e(TAG, "handshake failed to ${req.hostIp}:${req.hostPort} after $HANDSHAKE_ATTEMPTS attempts")
-            val reason = lastBindError?.message ?: "Handshake failed - check the PC host is running"
-            ConnectionState.failed(req.hostIp, req.hostPort, reason)
-            toastOnMain(reason)
-            stopSelf()
-            return
-        }
-        client = streamClient
-        ConnectionState.connected(req.hostIp, req.hostPort)
-        NowPlayingState.transport = { action -> streamClient.transport(action) }
-        // Phone -> PC navigation commands (open a playlist/row, go home).
-        NowPlayingState.sendCommand = { action, href -> streamClient.sendCmd(action, href) }
+        lastBindError?.let { Log.e(TAG, "could not open audio port $STREAM_LISTEN_PORT", it) }
+        Log.e(TAG, "handshake failed to ${req.hostIp}:${req.hostPort} after $HANDSHAKE_ATTEMPTS attempts")
+        return null
+    }
 
-        acquireLocks()
+    /** Current session's DSP pass, so the volume callback can reach it. */
+    @Volatile private var dspPass: DspPass? = null
 
+    /**
+     * Run one streaming session until the watchdog, a stream_event, or shutdown
+     * ends it. Returns STOP when the service is going away, RECONNECT otherwise.
+     */
+    private fun runSession(req: StartRequest, streamClient: StreamClient): SessionOutcome {
+        // Drop workers from previous sessions so the list stays small across
+        // many reconnects.
+        synchronized(threads) { threads.removeAll { !it.isAlive } }
         val mode = routingModeFrom(req.routing)
-        val channelConfig = when (mode) {
-            ChannelMode.STEREO -> AudioFormat.CHANNEL_OUT_STEREO
-            else -> AudioFormat.CHANNEL_OUT_MONO
+        val outChannels = if (mode == ChannelMode.STEREO || mode == ChannelMode.SWAP) 2 else 1
+        val rate = streamClient.negotiatedSampleRate
+        val frameMs = streamClient.negotiatedFrameMs
+        // Input frames from the host are always stereo int16.
+        val inputFrameBytes = (rate.toLong() * frameMs / 1000 * 4).toInt().coerceAtLeast(4)
+
+        val channelConfig = if (outChannels == 2) AudioFormat.CHANNEL_OUT_STEREO
+                            else AudioFormat.CHANNEL_OUT_MONO
+        val minBuffer = AudioTrack.getMinBufferSize(rate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+            .coerceAtLeast(1)
+        // The track holds a cushion on top of the jitter buffer so a scheduling
+        // hiccup in the play loop never becomes silence. We never pre-fill it:
+        // the PI loop keeps the JitterBuffer at target and the track stays near
+        // empty, which is what keeps end-to-end latency low.
+        val trackCushionBytes = (req.jitterMs.toLong() * 3 / 2 * rate / 1000 * outChannels * 2).toInt()
+        // AudioTrack.Builder is the only API surface that carries audio
+        // attributes + performance mode (the legacy constructor has neither).
+        val audioFormat = AudioFormat.Builder()
+            .setSampleRate(rate)
+            .setChannelMask(channelConfig)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .build()
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val builder = AudioTrack.Builder()
+            .setContext(applicationContext)
+            .setAudioAttributes(attrs)
+            .setAudioFormat(audioFormat)
+            .setBufferSizeInBytes((trackCushionBytes * 2).coerceAtLeast(minBuffer * 2))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+        // Low-latency fast path (API 27+): the same AAudio path Oboe wraps,
+        // without dragging the NDK into the build.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         }
-        // Output channels: stereo stays 2, every other routing mode outputs mono.
-        val outChannels = if (mode == ChannelMode.STEREO) 2 else 1
-        val jitterBytes = req.jitterMs * req.sampleRate * 2 * outChannels / 1000
-        val minBuffer = AudioTrack.getMinBufferSize(req.sampleRate, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
-        // The AudioTrack itself holds a second cushion on top of the jitter queue,
-        // so a scheduling hiccup in the play loop never becomes silence.
-        val track = AudioTrack(
-            AudioManager.STREAM_MUSIC,
-            req.sampleRate,
-            channelConfig,
-            AudioFormat.ENCODING_PCM_16BIT,
-            (jitterBytes * 2).coerceAtLeast(minBuffer.coerceAtLeast(1) * 2),
-            AudioTrack.MODE_STREAM
-        )
-        track.play()
+        val track = builder.build()
         audioTrack = track
 
-        // Pre-roll: fill the AudioTrack with a chunk of audio before playback
-        // starts, and re-fill whenever the queue starves. Without this the track
-        // begins empty and every Wi-Fi hiccup turns into an audible stutter.
-        val preRollBytes = (jitterBytes / 2).coerceAtLeast(1)
-        // Re-priming after a starvation costs silence, so refill with less than the
-        // initial pre-roll instead of stalling for the whole buffer again.
-        val rePrimeBytes = minOf(preRollBytes, req.sampleRate * 2 * outChannels / 10) // <= 100 ms
-        // Only trim when we are far behind (8x the buffer); trimming early is what
-        // makes the audio skip ahead.
-        val maxQueuedBytes = jitterBytes * 8
-        val queuedBytes = AtomicInteger(0)
+        val jb = JitterBuffer(
+            frameBytes = inputFrameBytes,
+            sampleRate = rate,
+            expectedFrameMs = frameMs.toFloat(),
+            initialTargetMs = req.jitterMs,
+        )
+        val dsp = DspPass()
+        dsp.setTargetScalar(streamClient.hostVolumeScalar)
+        dspPass = dsp
+        val clock = ClockPi()
 
-        // Set the flag BEFORE spawning: both worker loops test `streaming` on
-        // entry, so starting them first let them exit immediately and the stream
-        // silently produced no audio.
-        streaming = true
+        sessionAlive = true
+        sessionEnded = false
 
-        // Receive: UDP datagrams -> queue
+        // Pre-roll: half the target depth before the first write, so the very
+        // first Wi-Fi hiccup is already covered. Timeout keeps an idle host
+        // (send_when_idle=false sends nothing) from hanging the session.
+        val preRollFrames = maxOf(1, jb.targetFrames / 2)
+        val preRollDeadline = SystemClock.elapsedRealtime() + 3000
+
+        // Receive: UDP datagrams -> jitter buffer (reorder/PLC happen inside).
         spawn("rx") {
-            while (streaming) {
+            while (sessionAlive && streaming) {
                 val frame = try {
-                    client?.udpReceive() ?: break
-                } catch (e: java.net.SocketException) {
-                    break  // socket closed during shutdown; not an error
+                    streamClient.udpReceiveFrame()
+                } catch (_: SocketTimeoutException) {
+                    continue   // idle host; watchdog decides if this is fatal
+                } catch (_: SocketException) {
+                    break      // socket closed during shutdown; not an error
                 }
-                if (frame.isEmpty()) continue
-                bufferQueue.offer(frame)
-                queuedBytes.addAndGet(frame.size)
-                // If playback fell far behind, drop the oldest audio rather than
-                // drifting further from the PC.
-                while (queuedBytes.get() > maxQueuedBytes) {
-                    val stale = bufferQueue.poll() ?: break
-                    queuedBytes.addAndGet(-stale.size)
-                }
+                if (frame == null || frame.payload.isEmpty()) continue
+                jb.offer(frame, SystemClock.elapsedRealtime())
             }
         }
-        // Play: routing + gain -> AudioTrack
+
+        // Play: jitter buffer -> DSP -> AudioTrack, with the PI clock loop.
         spawn("play") {
             var primed = false
-            var needPrime = true
-            val bytesPerFrame = 2 * outChannels
-            var writtenFrames = 0L
-            var lastTune = android.os.SystemClock.elapsedRealtime()
-            var rate = 1.0
-            while (streaming) {
+            var lastPi = SystemClock.elapsedRealtime()
+            while (sessionAlive && streaming) {
+                val now = SystemClock.elapsedRealtime()
                 if (!primed) {
-                    val want = if (needPrime) preRollBytes else rePrimeBytes
-                    if (queuedBytes.get() < want) {
-                        Thread.sleep(20)
-                        continue
+                    if (jb.heldFrames < preRollFrames) {
+                        if (now > preRollDeadline) primed = true  // idle host: start anyway
+                        else { Thread.sleep(10); continue }
                     }
                     primed = true
-                    needPrime = false
+                    track.play()
                 }
-                val frame = bufferQueue.poll(500, TimeUnit.MILLISECONDS)
-                if (frame == null) {
-                    // Nothing arrived for half a second: the buffer starved, so
-                    // wait for a fresh pre-roll instead of emitting gaps.
-                    primed = false
-                    needPrime = true
+                val payload = jb.take(now)
+                if (payload == null) {
+                    // Nothing ready: holdback window or total starvation. Sleep
+                    // briefly; the track simply underruns while the host is idle,
+                    // which is correct (no PCM means no sound, no artificial gaps).
+                    Thread.sleep(10)
                     continue
                 }
-                queuedBytes.addAndGet(-frame.size)
-                val routed = routeFrames(frame, mode)
-                val boosted = applyGain(routed, req.gainDb)
-                track.write(boosted, 0, boosted.size)
-                writtenFrames += boosted.size / bytesPerFrame
+                val out = dsp.process(payload, payload.size, mode, req.gainDb)
+                var off = 0
+                while (off < out.size && sessionAlive && streaming) {
+                    val n = track.write(out, off, out.size - off)
+                    if (n <= 0) break
+                    off += n
+                }
 
-                // Clock-slip correction. The PC sends at its own 48 kHz crystal and
-                // the phone plays back at its own, and the two drift apart by tens of
-                // ppm. Left alone the buffer creeps up until the trim fires (a hard
-                // skip) or drains until it starves (a stutter) - both repeat every few
-                // seconds and sound like glitter. Nudge the playback rate by a hair so
-                // the buffer level returns to the target; the correction stays well
-                // under 1%, which is inaudible.
-                val now = android.os.SystemClock.elapsedRealtime()
-                if (now - lastTune >= 1000) {
-                    lastTune = now
-                    val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                    val inTrack = (writtenFrames - head).coerceAtLeast(0L)
-                    val level = inTrack + queuedBytes.get() / bytesPerFrame
-                    val target = (preRollBytes / bytesPerFrame).toLong()
-                    val err = (level - target).toDouble() / target
-                    val next = (rate + err * 0.05).coerceIn(0.99, 1.01)
-                    if (Math.abs(next - rate) > 0.0002) {
+                // Clock-drift control: hold the buffer at target by nudging the
+                // playback speed within ±0.5% (inaudible), every 250 ms.
+                if (now - lastPi >= 250) {
+                    lastPi = now
+                    val speed = clock.update(jb.heldFrames, jb.targetFrames, now)
+                    if (speed != 1.0f) {
                         runCatching {
-                            val params = track.getPlaybackParams()
-                            params.setSpeed(next.toFloat())
-                            track.setPlaybackParams(params)
+                            val params = PlaybackParams()
+                            params.speed = speed
+                            track.playbackParams = params
                         }
-                        rate = next
-                        Log.d(TAG, "buffer ${level}f target ${target}f -> rate ${"%.5f".format(rate)}")
                     }
                 }
             }
         }
-        // Latency probe over the TCP control channel
-        spawn("ping") {
-            while (streaming) {
-                Thread.sleep(2000)
-                client?.pingLatency()
+
+        // Watch: host liveness, phone heartbeat telemetry, clock sync.
+        spawn("watch") {
+            var lastPhb = 0L
+            var lastSync = 0L
+            while (sessionAlive && streaming) {
+                Thread.sleep(500)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastPhb >= 1000) {
+                    lastPhb = now
+                    streamClient.sendPhb(org.json.JSONObject().apply {
+                        put("buffer_ms", jb.heldFrames * frameMs)
+                        put("target_ms", jb.targetFrames * frameMs)
+                        put("lost_frames", jb.lostFrames)
+                        put("plc_frames", jb.plcFrames)
+                        put("drift", clock.rate.toDouble())
+                        put("proto", streamClient.proto)
+                    })
+                }
+                if (now - lastSync >= 5000) {
+                    lastSync = now
+                    streamClient.timeSync()
+                }
+                // Liveness: 2.5 heartbeat intervals without hb or pong (PROTOCOL §3).
+                // Only enforced once the host has proven it sends heartbeats, so a
+                // genuinely old v1 host is never wrongly declared dead.
+                if (streamClient.hbSeen && !streamClient.hostAlive(5000)) {
+                    Log.w(TAG, "host heartbeat stale - ending session")
+                    sessionEnded = true
+                    sessionAlive = false
+                }
             }
         }
+
+        // Wait for any worker to end the session, then tear it down.
+        while (sessionAlive && streaming) {
+            Thread.sleep(100)
+        }
+        sessionAlive = false
+        threads.forEach { it.interrupt() }
+        // rx may be blocked in udpSocket.receive() for up to its soTimeout;
+        // give the workers a moment to notice, then move on regardless.
+        Thread.sleep(200)
+        try { track.stop() } catch (_: IllegalStateException) {}
+        runCatching { track.release() }
+        if (audioTrack === track) audioTrack = null
+        dspPass = null
+        return if (streaming) SessionOutcome.RECONNECT else SessionOutcome.STOP
     }
 
     override fun onDestroy() {
         streaming = false
+        sessionAlive = false
         ConnectionState.idle()
         NowPlayingState.transport = null
         NowPlayingState.sendCommand = null
         NowPlayingState.clear()
         BridgeState.clearVState()
-        threads.forEach { it.interrupt() }
-        threads.clear()
-        bufferQueue.clear()
+        synchronized(threads) {
+            threads.forEach { it.interrupt() }
+            threads.clear()
+        }
         audioTrack?.let {
             try { it.stop() } catch (_: IllegalStateException) {}
             it.release()
         }
         audioTrack = null
+        dspPass = null
         releaseSession()
         releaseLocks()
         super.onDestroy()
@@ -327,11 +449,14 @@ class AudioStreamService : Service() {
                 body()
             } catch (_: InterruptedException) {
                 // shutdown requested
+            } catch (t: Throwable) {
+                Log.e(TAG, "session worker $name died", t)
+                sessionAlive = false
             }
         }
         t.name = "wpaudio-$name"
         t.isDaemon = true
-        threads.add(t)
+        synchronized(threads) { threads.add(t) }
         t.start()
     }
 
