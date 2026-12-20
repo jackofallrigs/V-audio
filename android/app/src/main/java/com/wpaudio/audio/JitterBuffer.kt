@@ -74,13 +74,20 @@ class JitterBuffer(
         targetFrames = msToFrames(initialTargetMs)
     }
 
+    // Depth is counted in frames (packets), and one frame lasts expectedFrameMs,
+    // so X ms == X / expectedFrameMs frames. The old formula returned samples
+    // (ms * sampleRate / 1000), inflating targetFrames ~882x: the PI loop then
+    // saw a huge negative error and pinned playback at its -0.5% clamp (audio
+    // played slow, buffer crept up forever) and pre-roll could never be met.
     private fun msToFrames(ms: Int): Int =
-        max(1, (ms.toLong() * sampleRate / 1000).toInt())
+        max(1, (ms / expectedFrameMs).toInt())
 
     /**
      * Feed one datagram. [nowMs] is elapsedRealtime() at receive time.
-     * Late duplicates are dropped; gaps are counted here and concealed at
-     * drain time once the holdback window proves the frame is not coming.
+     * Late duplicates are dropped; a gap is *concealed* at drain time (take())
+     * once the holdback window proves the frame is not coming, and counted as
+     * lost there — not here, because nextSeq is the drain pointer and lags the
+     * arrival frontier by the buffer depth.
      */
     @Synchronized
     fun offer(frame: StreamFrame, nowMs: Long) {
@@ -93,7 +100,11 @@ class JitterBuffer(
             dupFrames++                   // late or retransmitted; drop
             return
         }
-        if (delta > 0) lostFrames += delta
+        // No lostFrames += delta here: delta = frame.seq - nextSeq includes the
+        // frames merely *buffered* ahead of the drain pointer, not lost ones.
+        // Counting it added the whole buffer depth to lost_frames on every
+        // arrival (~135 frames x 50 pps ~= 6.7k/s of phantom "loss"). Real loss
+        // is counted in take() when PLC fires for a confirmed gap.
         // Jitter sample against the expected cadence (gaps included).
         if (lastArrivalMs >= 0) {
             val d = abs((nowMs - lastArrivalMs).toDouble() - expectedFrameMs)
@@ -139,6 +150,7 @@ class JitterBuffer(
             if (nowMs - earliest.arrivalMs < holdbackMs) return null
             val src = lastGood ?: return null
             plcFrames++
+            lostFrames++                  // a concealed frame was a lost frame
             nextSeq++
             plcPending = true
             return fadeEdges(src.copyOf(), fadeIn = false)
