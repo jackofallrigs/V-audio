@@ -167,14 +167,22 @@ buffer fill ms, drift ppm, codec, sample rate, volume scalar.
 
 ## 6. Discovery & pairing (v2 additions)
 
+Implemented: host side in d043080, phone side in 1000335.
+
 - **mDNS**: host advertises `_wpaudio._tcp` with TXT `proto=2`, `cp=9100`,
-  `sid=<host_id>`; phone browses continuously. Replaces manual IP entry in the
-  happy path.
+  `sid=<host_id>`. The phone browses while the settings drawer is open —
+  not continuously, since there is no reason to keep the radio awake with
+  no UI up — resolving each hit to an IP and control port, shown as
+  tappable rows. Replaces manual IP entry in the happy path.
 - **Legacy broadcast** (5200) kept, announce payload gains `"proto": 2`.
-- **QR pairing**: PC shows a QR of
-  `{"proto":2,"ip":"192.168.x.x","cp":9100,"dp":5200,"hid":"<host_id>"}`;
-  phone scans → prefills host IP/port → v2_hello. No token needed on a trusted
-  LAN; `pair_token` in hello is reserved for future gated mode.
+  The "Discover PC" button merges mDNS hits with the broadcast sweep.
+- **QR pairing**: the dashboard shows a QR of
+  `wpaudio://pair?proto=2&ip=192.168.x.x&cp=9100&dp=5200&hid=<host_id>`
+  — the fields originally specced here as a JSON blob, but as a URI so
+  stock camera apps open the link directly. Scan → the app prefills host
+  IP/port (cold start or `onNewIntent`) → user presses Connect →
+  v2_hello. No token needed on a trusted LAN; `pair_token` in hello is
+  reserved for future gated mode.
 
 ## 7. Compatibility & versioning
 

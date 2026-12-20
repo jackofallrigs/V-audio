@@ -208,10 +208,12 @@ Run each long enough to be meaningful; record pass/fail + observations in §7.
       is the PC control surface: a double-click launcher that runs the host as a hidden
       background process and shows a widget window (Start / Open Dashboard / Stop). Decide
       whether a true minimise-to-tray icon is wanted (would add pystray/pywin32).
-- [ ] **Discovery:** broadcast (5200) works. **mDNS `_wpaudio._tcp` and QR pairing
-      (PROTOCOL §6): decided 2026-12-20 — implement.** Host advertises, the phone
-      browses continuously, the dashboard shows a pairing QR. Landing in this
-      release; live-check on a real phone after the next host restart.
+- [x] **Discovery:** broadcast (5200) works. **mDNS `_wpaudio._tcp` + QR pairing
+      (PROTOCOL §6) implemented:** host advertises (d043080), the phone browses
+      while settings are open and accepts `wpaudio://pair` QR intents (1000335),
+      the dashboard shows a pairing QR with a copy button. Mechanism-tested
+      standalone; live phone check pending the next host restart (the running
+      host predates the mDNS code — see §7).
 - [ ] **Play-Store compliance:** see `RELEASE-PLAN.md` §5. **Strategic constraint:** the
       YouTube-engine build cannot pass Play review (WebView wrapper + cookie import +
       ToS). Channel decided 2026-12-20: **GitHub Releases first**; a clean Play
@@ -235,11 +237,16 @@ Run each long enough to be meaningful; record pass/fail + observations in §7.
   computation (single writer, many readers) — shipped in d6ba44c. Live-confirmed
   2026-12-20: five rapid `/api/status` polls on the running host all reported a
   stable 100.0 pps (frame_ms=10). *Status: closed (d6ba44c, live-verified).*
-- **mDNS + QR pairing — in progress.** PROTOCOL §6 specifies them; decided
-  2026-12-20 to implement rather than descope: host mDNS advertisement
-  (`_wpaudio._tcp`), phone NsdManager browsing, dashboard QR carrying a
-  `wpaudio://pair` URI. *Status: implementing this release; live phone check
-  pending after the next host restart.*
+- **mDNS + QR pairing — implemented, live check pending.** PROTOCOL §6
+  specifies them; decided 2026-12-20 to implement rather than descope.
+  Host side (d043080): mDNS advertisement, per-install `host_id`,
+  `/api/pair` + `/api/qr.svg`, dashboard pairing card. Phone side
+  (1000335): NsdManager browsing in the settings drawer, `wpaudio://pair`
+  QR intent handling. Mechanism-tested standalone 2026-12-20 (zeroconf
+  register/browse round-trip with correct port and TXT; QR renders a
+  valid ~36 KB SVG). The running host predates this code, so a host
+  restart is required before the live phone check.
+  *Status: code complete; live E2E pending next host restart.*
 - **Name-based device resolution — live-verified.** Implemented + unit-tested
   (config round-trip, `_match_device`); on 2026-12-20 the host captured "CABLE Input
   (VB-Audio Virtual Cable) [Loopback]" by name @ 48 kHz and the end-to-end ear test
