@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Near-black base under the neon mesh backdrop (matches desktop shell). -->
+    <color name="vBackdrop">#05010C</color>
+</resources>

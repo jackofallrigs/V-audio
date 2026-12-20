@@ -1,0 +1,19 @@
+/* V audio — "coloros-17" theme. The Living Flow / Liquid Acrylic direction:
+   a deep indigo night sky, luminous blue-violet glass and cool light edges.
+   Colours sampled from OPPO's official ColorOS 17 hero artwork — #011325
+   night navy, the #1c1a47–#6655ab indigo band, #3767b8 luminous blue.
+   Vencord-style: plain CSS, hot-reloaded the moment you save it.
+   --bg-video stays unset so your own photo/clip shows through the acrylic. */
+:root {
+  --sky-top: #011325;
+  --sky-bottom: #2a2867;
+  --glass-bg: rgba(14, 15, 44, 0.52);
+  --glass-bg-strong: rgba(7, 8, 26, 0.74);
+  --glass-border: rgba(202, 213, 233, 0.2);
+  --glass-blur: 30px;
+  --accent-color: #6f9bff;
+  --accent-2: #9680eb;
+  --ink: #edf2ff;
+  --rain-color: rgba(111, 155, 255, 0.22);
+  --lightning-color: #9db8ff;
+}

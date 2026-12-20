@@ -1,0 +1,16 @@
+/* V audio — "midnight-storm" starter theme.
+   Near-black blue night, stormy sky-blue accents.
+   Vencord-style: plain CSS, hot-reloaded the moment you save it.
+   Optional: set --bg-video: "clip.mp4"; to pin a background loop to this theme. */
+:root {
+  --sky-top: #05070f;
+  --sky-bottom: #101a30;
+  --glass-bg: rgba(10, 13, 22, 0.56);
+  --glass-bg-strong: rgba(6, 8, 15, 0.75);
+  --glass-border: rgba(125, 211, 252, 0.18);
+  --glass-blur: 26px;
+  --accent-color: #7dd3fc;
+  --accent-2: #38bdf8;
+  --rain-color: rgba(125, 211, 252, 0.2);
+  --lightning-color: #bae6fd;
+}

@@ -1,0 +1,9 @@
+{
+  "device_index": 27,
+  "sample_rate": 48000,
+  "channels": 2,
+  "frame_ms": 20,
+  "host_gain_db": 2.0,
+  "send_when_idle": true,
+  "verbose": true
+}

@@ -1,0 +1,81 @@
+{
+  "name": "youtube-storm",
+  "productName": "V",
+  "version": "1.3.0",
+  "description": "V — cinematic YouTube Music desktop player: looping video backdrop, VisionOS frosted-glass UI, 10-band EQ, audio-reactive visualizer. Tuned for AMD RDNA 3 GPUs.",
+  "author": "jacka",
+  "license": "MIT",
+  "main": "dist/main.js",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-assets.js",
+    "start": "npm run build && electron .",
+    "dev": "npm run build && electron . --enable-logging",
+    "dist": "tsc -p tsconfig.json && node scripts/copy-assets.js && electron-builder --win nsis"
+  },
+  "dependencies": {
+    "chokidar": "^3.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.9",
+    "electron": "^31.3.1",
+    "electron-builder": "^24.13.3",
+    "typescript": "^5.5.4"
+  },
+  "build": {
+    "appId": "com.jacka.vaudio",
+    "productName": "V",
+    "artifactName": "V-${version}-setup.${ext}",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "starter",
+        "to": "starter"
+      },
+      {
+        "from": "scripts/import-login.js",
+        "to": "scripts/import-login.js"
+      },
+      {
+        "from": "../pc_host",
+        "to": "pc_host",
+        "filter": [
+          "**/*.py",
+          "**/*.html",
+          "**/*.json"
+        ]
+      }
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/app.ico",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "V",
+      "include": "build/installer.nsh",
+      "uninstallDisplayName": "V",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}

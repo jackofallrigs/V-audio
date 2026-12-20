@@ -1,0 +1,41 @@
+# The workspace root also holds unrelated projects, SDKs and scratch files.
+# Only the V audio project is tracked: whitelist the top level, then ignore
+# build output and secrets inside the tracked directories.
+/*
+!/youtube-storm/
+!/android/
+!/pc_host/
+!/README.md
+!/PRIVACY.md
+!/RELEASE-PLAN.md
+!/.gitignore
+
+# --- youtube-storm (PC app) ---
+youtube-storm/node_modules/
+youtube-storm/dist/
+youtube-storm/release/
+youtube-storm/*.log
+
+# --- android (phone app) ---
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+android/*.jks
+android/**/*.apk
+android/morning-verify.log
+android/captures/
+
+# --- pc_host (wireless hub) ---
+pc_host/__pycache__/
+pc_host/*.pyc
+pc_host/bridge.json
+pc_host/cmd.json
+
+# --- hard safety net: never commit session cookies or signing keys ---
+session*.json
+vsession.json
+*.jks
+keystore.properties

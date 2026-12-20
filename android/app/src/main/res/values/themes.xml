@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Dark, title-bar-free theme. Without any theme the system applied its
+      default one, which drew a native "V audio" title bar above the Compose UI
+      and a light window background that washed out the neon mesh backdrop.
+    -->
+    <style name="Theme.VAudio" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/vBackdrop</item>
+        <item name="android:statusBarColor">@color/vBackdrop</item>
+        <item name="android:navigationBarColor">@color/vBackdrop</item>
+    </style>
+</resources>

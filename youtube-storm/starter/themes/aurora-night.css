@@ -1,0 +1,16 @@
+/* V audio — "aurora-night" starter theme. Matches the shipped Arora Lights backdrop:
+   teal night sky, aurora-green accents, cool sky blue secondary.
+   Vencord-style: plain CSS, hot-reloaded the moment you save it.
+   Optional: set --bg-video: "clip.mp4"; to pin a background loop to this theme. */
+:root {
+  --sky-top: #02101c;
+  --sky-bottom: #0b2b30;
+  --glass-bg: rgba(6, 16, 20, 0.55);
+  --glass-bg-strong: rgba(3, 10, 13, 0.74);
+  --glass-border: rgba(140, 233, 200, 0.18);
+  --glass-blur: 26px;
+  --accent-color: #6ee7b7;
+  --accent-2: #38bdf8;
+  --rain-color: rgba(110, 231, 183, 0.18);
+  --lightning-color: #8ff5d2;
+}

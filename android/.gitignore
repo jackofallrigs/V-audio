@@ -1,0 +1,8 @@
+# Release signing material — never commit the key or its password.
+keystore.properties
+*.jks
+*.keystore
+
+build/
+.local/
+.kotlin/

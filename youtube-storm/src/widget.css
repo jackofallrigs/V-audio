@@ -1,0 +1,1394 @@
+/* ===========================================================================
+   V — VisionOS glass shell.
+
+   The YouTube Music page is hidden (display:none) and acts purely as the
+   playback/library engine; everything styled below is our own DOM, painted
+   over a full-bleed looping video layer. Themes may override --glass-bg,
+   --glass-blur, --accent, --bg-video.
+   =========================================================================== */
+
+:root {
+  /* Theme contract (Vencord-style .css files override these):
+     --glass-bg, --glass-blur, --glass-border, --accent-color, --bg-video,
+     --sky-top, --sky-bottom. --accent is an alias so both names work. */
+  --glass-bg: rgba(16, 18, 26, 0.55);
+  --glass-bg-strong: rgba(10, 12, 18, 0.74);
+  --glass-border: rgba(255, 255, 255, 0.14);
+  --glass-blur: 26px;
+  --ink: #f3f6ff;
+  --ink-dim: rgba(233, 238, 255, 0.66);
+  --ink-faint: rgba(233, 238, 255, 0.42);
+  --accent-color: #8fd6ff;
+  --accent: var(--accent-color);
+  --accent-2: #b39bff;
+  --sky-top: #070a12;
+  --sky-bottom: #131727;
+  /* User-controlled frosted glass for the UI itself (never the background). */
+  --ys-glass-alpha: 1;
+  --ys-glass-blur: var(--glass-blur);
+  --panel-bg: color-mix(in srgb, var(--glass-bg) calc(var(--ys-glass-alpha) * 100%), transparent);
+  --panel-bg-strong: color-mix(
+    in srgb,
+    var(--glass-bg-strong) calc(var(--ys-glass-alpha) * 100%),
+    transparent
+  );
+  /* Layered shadows + inner bevels give the panels real depth. */
+  --depth:
+    0 30px 68px rgba(0, 0, 0, 0.55),
+    0 2px 6px rgba(0, 0, 0, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.34);
+  --depth-soft:
+    0 14px 34px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.26);
+  --depth-ctl:
+    0 8px 18px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --radius: 22px;
+}
+
+* { box-sizing: border-box; }
+
+html,
+body {
+  margin: 0;
+  background: transparent !important;
+  color: var(--ink);
+  font-family: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
+  overflow: hidden;
+  cursor: default;
+  -webkit-font-smoothing: antialiased;
+}
+
+a { color: var(--accent); }
+
+/* --- the engine stays invisible -------------------------------------------
+   Not display:none: YouTube Music's Polymer components measure their own width
+   and drop the track title / byline when the layout collapses, so the page has
+   to keep a real size. It is painted at opacity 0, behind everything, and
+   cannot receive pointer events. */
+body.ys-full ytmusic-app {
+  width: 100vw !important;
+  height: 100vh !important;
+}
+
+/* In the 520x210 widget the engine is still laid out at full app size, or the
+   player bar would collapse and stop exposing the track title. */
+body.ys-widget ytmusic-app {
+  width: 1160px !important;
+  height: 760px !important;
+}
+
+body:not(.ys-login) ytmusic-app {
+  position: fixed !important;
+  inset: 0 !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  z-index: -2 !important;
+}
+
+body.ys-full ytmusic-app a { -webkit-user-drag: none; }
+
+/* ...except while signing in, when the real page is the whole point. */
+body.ys-login ytmusic-app {
+  position: static !important;
+  width: auto !important;
+  height: auto !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  z-index: auto !important;
+}
+
+body.ys-login { background: #fff !important; }
+body.ys-login #ys-bg,
+body.ys-login #ys-shell,
+body.ys-login #ys-stage,
+body.ys-login #ys-modal-backdrop { display: none !important; }
+
+/* ---------------------------------------------------------------------------
+   Background video layer: two stacked clips that crossfade. Fixed in place —
+   it never moves with the cursor and the UI sliders never touch it.
+   --------------------------------------------------------------------------- */
+#ys-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+}
+
+#ys-bg video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 1.1s ease;
+}
+
+#ys-bg video.on { opacity: 1; }
+
+#ys-bg .ys-fallback {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(120% 80% at 12% 8%, rgba(80, 120, 255, 0.35), transparent 60%),
+    radial-gradient(100% 70% at 88% 92%, rgba(179, 155, 255, 0.32), transparent 62%),
+    linear-gradient(160deg, var(--sky-top), var(--sky-bottom) 55%, #05070c);
+  background-image: var(--bg-video, unset);
+}
+
+/* A soft scrim keeps text legible no matter which clip is showing. */
+body::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(4, 6, 12, 0.5), rgba(4, 6, 12, 0.16) 45%, rgba(4, 6, 12, 0.55));
+}
+
+/* ---------------------------------------------------------------------------
+   Glass primitives
+   Only the large panels pay for real backdrop blur. Small controls use a
+   translucent fill instead, which is what keeps long lists scrolling smoothly.
+   --------------------------------------------------------------------------- */
+#ys-topbar,
+#ys-side,
+#ys-hero,
+#ys-card,
+#ys-modal,
+#ys-toast,
+#ys-loginbar,
+.ys-picker {
+  background: var(--panel-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--depth-soft);
+  backdrop-filter: blur(var(--ys-glass-blur)) saturate(165%);
+  -webkit-backdrop-filter: blur(var(--ys-glass-blur)) saturate(165%);
+}
+
+/* Larger panels carry the deeper shadow. */
+#ys-hero,
+#ys-modal,
+#ys-side,
+#ys-topbar {
+  box-shadow: var(--depth);
+}
+
+.ys-card-tile,
+.ys-item,
+.ys-action,
+.ys-pill,
+.ys-ctl,
+.ys-mini,
+.ys-vol,
+.ys-btn,
+.ys-wbtn,
+.ys-search,
+.ys-select,
+.ys-strip,
+.ys-picker-item {
+  background: color-mix(
+    in srgb,
+    var(--glass-bg-strong) calc(var(--ys-glass-alpha) * 58%),
+    transparent
+  );
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--depth-ctl);
+}
+
+/* ---------------------------------------------------------------------------
+   Expanded shell (1160 x 760)
+   --------------------------------------------------------------------------- */
+#ys-shell {
+  position: relative;
+  z-index: 5;
+  display: grid;
+  grid-template-columns: 214px 1fr;
+  grid-template-rows: auto 1fr;
+  gap: 12px;
+  height: 100vh;
+  padding: 10px 12px 12px;
+  transition: grid-template-columns 220ms ease;
+}
+
+/* Sidebar collapsed to an icon rail. */
+#ys-shell.ys-rail { grid-template-columns: 76px 1fr; }
+#ys-shell.ys-rail #ys-side { padding: 10px 6px; }
+#ys-shell.ys-rail .ys-navitem { justify-content: center; gap: 0; padding: 0; }
+#ys-shell.ys-rail .ys-navitem .ys-btn-label { display: none; }
+#ys-shell.ys-rail .ys-navitem svg { width: 19px; height: 19px; }
+
+body.ys-widget #ys-shell { display: none; }
+
+#ys-topbar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 48px;
+  padding: 0 11px;
+  border-radius: 16px;
+  -webkit-app-region: drag;
+}
+
+#ys-topbar .ys-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  color: var(--ink-dim);
+  padding-right: 6px;
+}
+
+#ys-topbar .ys-brand svg { width: 18px; height: 18px; color: var(--accent); }
+
+#ys-topbar .ys-spacer,
+#ys-modal .ys-spacer { flex: 1; }
+
+.ys-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: min(430px, 42vw);
+  height: 34px;
+  padding: 0 6px 0 10px;
+  border-radius: 999px;
+  -webkit-app-region: no-drag;
+}
+
+.ys-search svg { width: 15px; height: 15px; color: var(--ink-faint); flex: none; }
+
+.ys-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  background: transparent;
+  border: 0;
+  outline: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.ys-search-input::placeholder { color: var(--ink-faint); }
+
+.ys-search-go {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+
+.ys-search-go:hover { background: rgba(255, 255, 255, 0.1); color: var(--ink); }
+
+.ys-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.ys-pill svg { width: 15px; height: 15px; }
+.ys-pill:hover { color: var(--ink); background: rgba(255, 255, 255, 0.12); }
+
+.ys-wbtn {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--ink-dim);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.ys-wbtn svg { width: 14px; height: 14px; }
+.ys-wbtn:hover { color: var(--ink); background: rgba(255, 255, 255, 0.13); }
+
+/* --- sidebar -------------------------------------------------------------- */
+#ys-side {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 8px;
+  border-radius: var(--radius);
+}
+
+.ys-nav { display: flex; flex-direction: column; gap: 2px; }
+
+.ys-navitem {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ys-navitem svg { width: 16px; height: 16px; flex: none; }
+.ys-navitem:hover { background: rgba(255, 255, 255, 0.09); color: var(--ink); }
+
+.ys-navitem.active {
+  color: #061018;
+  background: linear-gradient(120deg, var(--accent), var(--accent-2));
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35);
+}
+
+/* --- main column ---------------------------------------------------------- */
+#ys-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+}
+
+#ys-hero {
+  display: grid;
+  grid-template-columns: 344px minmax(0, 1fr) 268px;
+  align-items: center;
+  gap: 22px;
+  min-height: 420px;
+  padding: 20px 24px;
+  border-radius: var(--radius);
+  perspective: 900px;
+}
+
+.ys-art-wrap {
+  width: 344px;
+  height: 344px;
+  flex: none;
+  border-radius: 26px;
+  overflow: hidden;
+  /* Ambient colour bleed from the active theme accent. */
+  box-shadow:
+    0 40px 80px rgba(0, 0, 0, 0.6),
+    0 22px 96px -22px var(--accent-color),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  background: linear-gradient(140deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.03));
+}
+
+.ys-hero-art {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: none;
+  transform-style: preserve-3d;
+  transition: transform 120ms linear;
+}
+
+.ys-hero-center {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ys-hero-title {
+  font-size: 40px;
+  font-weight: 650;
+  letter-spacing: -0.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ys-hero-artist {
+  font-size: 18px;
+  color: var(--ink-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ys-hero-controls {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  margin-top: 2px;
+}
+
+.ys-ctl {
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+
+.ys-ctl svg { width: 24px; height: 24px; }
+.ys-ctl { box-shadow: var(--depth-ctl); }
+.ys-ctl:hover { color: var(--ink); background: rgba(255, 255, 255, 0.14); }
+
+/* Play/pause is a pill rather than another circle. */
+.ys-ctl.primary {
+  width: 104px;
+  height: 60px;
+  border-radius: 999px;
+  color: #061018;
+  background: linear-gradient(120deg, var(--accent-color), var(--accent-2));
+  box-shadow:
+    0 18px 40px rgba(120, 180, 255, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+
+.ys-ctl.primary svg { width: 28px; height: 28px; }
+.ys-ctl.like.active { color: var(--accent-color); }
+.ys-ctl.like.active svg { filter: drop-shadow(0 0 10px var(--accent-color)); }
+
+/* --- playback transport: seek bar + times (the spectrum band was removed) -- */
+.ys-viz { margin-top: 10px; }
+
+/* --- the actual media player bar ------------------------------------------ */
+.ys-progress {
+  position: relative;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+}
+
+.ys-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 6px;
+  bottom: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.5);
+}
+
+.ys-progress-fill {
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-color), var(--accent-2));
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent-color) 55%, transparent);
+}
+
+.ys-progress-thumb {
+  position: absolute;
+  left: 0%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transform: translateX(-50%) scale(0.7);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.55);
+  transition: transform 130ms ease;
+}
+
+.ys-progress:hover .ys-progress-thumb,
+.ys-progress:focus-visible .ys-progress-thumb,
+.ys-progress.dragging .ys-progress-thumb {
+  transform: translateX(-50%) scale(1);
+}
+
+.ys-progress.dragging .ys-progress-thumb {
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.6), 0 0 0 4px color-mix(in srgb, var(--accent-color) 35%, transparent);
+}
+
+.ys-viz-times {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- right-hand quick cluster --------------------------------------------- */
+.ys-hero-side {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  align-self: stretch;
+  justify-content: center;
+}
+
+.ys-vol {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 16px;
+}
+
+.ys-vol svg { width: 17px; height: 17px; color: var(--ink-faint); flex: none; }
+
+.ys-vol-input {
+  flex: 1;
+  min-width: 0;
+  height: 5px;
+  accent-color: var(--accent-color);
+}
+
+.ys-mini {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 14px;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ys-mini svg { width: 17px; height: 17px; flex: none; }
+.ys-mini { box-shadow: var(--depth-ctl); }
+.ys-mini:hover { color: var(--ink); background: rgba(255, 255, 255, 0.13); }
+.ys-mini.active { color: #061018; background: linear-gradient(120deg, var(--accent-color), var(--accent-2)); }
+.ys-quick { display: flex; gap: 10px; }
+.ys-quick .ys-mini { flex: 1; }
+
+.ys-strip {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 14px;
+}
+
+.ys-strip-title { font-size: 14px; font-weight: 600; }
+.ys-strip-sub { font-size: 12px; color: var(--ink-faint); }
+
+/* --- result / library cards ---------------------------------------------- */
+.ys-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+  gap: 14px;
+  padding: 2px 4px 8px;
+  overflow-y: auto;
+  align-content: start;
+}
+
+.ys-card-tile {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 16px;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 140ms ease, background 140ms ease;
+}
+
+.ys-card-tile:hover {
+  transform: translateY(-4px);
+  background: rgba(255, 255, 255, 0.13);
+  box-shadow:
+    0 26px 52px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.ys-card-tile:active { transform: translateY(-1px) scale(0.99); }
+
+.ys-tile-art {
+  position: relative;
+  /* Explicit width: with aspect-ratio + flex stretch Chromium would resolve the
+     box to 1x1 instead of a square. */
+  width: 100%;
+  flex: none;
+  align-self: stretch;
+  aspect-ratio: 1 / 1;
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.ys-tile-art img { width: 100%; height: 100%; object-fit: cover; }
+
+.ys-tile-art-empty { display: grid; place-items: center; }
+.ys-tile-art-empty svg { width: 26px; height: 26px; color: var(--ink-faint); }
+
+.ys-tile-title {
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.3;
+  max-width: 100%;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ys-tile-sub {
+  max-width: 100%;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ys-skeleton { opacity: 0.35; animation: ys-pulse 1.4s ease-in-out infinite; }
+@keyframes ys-pulse { 50% { opacity: 0.16; } }
+
+/* ---------------------------------------------------------------------------
+   Compact widget (520 x 210)
+   --------------------------------------------------------------------------- */
+#ys-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  display: none;
+  place-items: center;
+  perspective: 1300px;
+}
+
+body.ys-widget #ys-stage { display: grid; }
+
+#ys-card {
+  width: 486px;
+  height: 178px;
+  display: grid;
+  grid-template-columns: 92px 1fr auto;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 26px;
+  transform: translateZ(40px);
+  transform-style: preserve-3d;
+  -webkit-app-region: drag;
+}
+
+#ys-card .ys-art {
+  width: 92px;
+  height: 92px;
+  border-radius: 16px;
+  object-fit: cover;
+  display: none;
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.5);
+}
+
+#ys-card .ys-meta { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+#ys-card .ys-title { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ys-card .ys-artist { font-size: 12px; color: var(--ink-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+#ys-card .ys-progress {
+  height: 5px;
+  margin-top: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+#ys-card .fill { height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+#ys-card .ys-times { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--ink-faint); font-variant-numeric: tabular-nums; }
+
+#ys-card .ys-controls { display: flex; flex-direction: column; gap: 6px; -webkit-app-region: no-drag; }
+
+.ys-btn {
+  width: 32px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+
+.ys-btn svg { width: 15px; height: 15px; }
+.ys-btn:hover { color: var(--ink); background: rgba(255, 255, 255, 0.13); }
+.ys-btn.primary { color: var(--accent); }
+
+#ys-card .ys-controls { flex-direction: row; flex-wrap: wrap; width: 96px; }
+
+/* ---------------------------------------------------------------------------
+   Modal (backgrounds / themes / EQ / settings)
+   --------------------------------------------------------------------------- */
+#ys-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: none;
+  place-items: center;
+  background: rgba(3, 5, 10, 0.5);
+  backdrop-filter: blur(6px);
+}
+
+#ys-modal-backdrop.open { display: grid; }
+
+#ys-modal {
+  width: min(880px, 92vw);
+  max-height: min(720px, 88vh);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 18px 18px;
+  border-radius: 24px;
+  background: var(--panel-bg-strong);
+  backdrop-filter: blur(calc(var(--ys-glass-blur) * 1.5)) saturate(170%);
+}
+
+#ys-modal header { display: flex; align-items: center; gap: 10px; }
+.ys-modal-title { font-size: 17px; font-weight: 620; }
+
+.ys-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.ys-tab {
+  padding: 7px 13px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ys-tab:hover { color: var(--ink); }
+.ys-tab.active { color: #061018; background: linear-gradient(120deg, var(--accent), var(--accent-2)); }
+
+.ys-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: auto;
+  min-height: 0;
+}
+
+.ys-panel[hidden] { display: none; }
+
+.ys-hint {
+  font-size: 12px;
+  color: var(--ink-faint);
+  padding: 4px 2px;
+}
+.ys-account { font-size: 12.5px; color: var(--ink-dim); padding: 8px 12px; border-radius: 14px; background: rgba(255, 255, 255, 0.07); }
+
+.ys-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ys-label { font-size: 12px; color: var(--ink-dim); }
+.ys-value { font-size: 11.5px; color: var(--ink-faint); font-variant-numeric: tabular-nums; min-width: 38px; }
+
+.ys-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 12px;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.ys-action svg { width: 15px; height: 15px; }
+.ys-action:hover { color: var(--ink); background: rgba(255, 255, 255, 0.13); }
+.ys-action.accent { color: #061018; background: linear-gradient(120deg, var(--accent), var(--accent-2)); }
+/* The chosen option in a row of mutually exclusive actions (e.g. loop speed). */
+.ys-action.active { color: #061018; background: linear-gradient(120deg, var(--accent), var(--accent-2)); box-shadow: 0 0 0 1px var(--accent), 0 6px 18px rgba(0, 0, 0, 0.35); }
+
+.ys-switch {
+  width: 46px;
+  height: 26px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+  position: relative;
+}
+
+.ys-switch::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 160ms ease;
+}
+
+.ys-switch.on { background: linear-gradient(120deg, var(--accent), var(--accent-2)); }
+.ys-switch.on::after { transform: translateX(20px); }
+
+.ys-range { width: 120px; accent-color: var(--accent); }
+
+.ys-grid:empty { display: none; }
+
+/* modal variant of the grid: flat tiles in a scrollable strip */
+.ys-panel .ys-grid {
+  flex: none;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  max-height: 300px;
+  padding-top: 2px;
+}
+
+.ys-panel .ys-grid:empty { display: none; }
+
+.ys-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  border-radius: 14px;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ys-item:hover { background: rgba(255, 255, 255, 0.13); }
+.ys-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 12px 26px rgba(0, 0, 0, 0.4); }
+.ys-item-name { font-size: 12px; font-weight: 550; word-break: break-all; }
+.ys-item-sub { font-size: 10.5px; color: var(--ink-faint); }
+
+/* --- equaliser ------------------------------------------------------------ */
+.ys-eq {
+  display: flex;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.ys-band { display: flex; flex-direction: column; align-items: center; gap: 6px; flex: 1; font-size: 10.5px; color: var(--ink-faint); }
+
+.ys-slider {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 20px;
+  height: 118px;
+  accent-color: var(--accent);
+  background: transparent;
+}
+
+.ys-sink { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+.ys-select {
+  flex: 1;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 12px;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.ys-select option { background: #10131c; color: var(--ink); }
+
+/* ---------------------------------------------------------------------------
+   Toast + login bar
+   --------------------------------------------------------------------------- */
+#ys-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  max-width: 72vw;
+  padding: 10px 16px;
+  border-radius: 999px;
+  opacity: 0;
+  transform: translate(-50%, 18px);
+  transition: opacity 220ms ease, transform 220ms ease;
+  pointer-events: none;
+}
+
+#ys-toast.show { opacity: 1; transform: translate(-50%, 0); }
+.ys-toast-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); flex: none; }
+.ys-toast-text { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+#ys-loginbar {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  z-index: 30;
+  display: none;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 18px;
+  color: #10131c;
+  background: rgba(255, 255, 255, 0.92);
+  font-size: 12.5px;
+}
+
+body.ys-login #ys-loginbar { display: flex; }
+#ys-loginbar .ys-action { color: #fff; }
+
+/* ---------------------------------------------------------------------------
+   Compact track list (playlists, albums, search results)
+   --------------------------------------------------------------------------- */
+.ys-grid.ys-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 2px 6px;
+}
+
+.ys-row-item {
+  display: grid;
+  grid-template-columns: 22px 38px minmax(0, 1.5fr) minmax(0, 1fr) 52px;
+  align-items: center;
+  gap: 11px;
+  height: 44px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.ys-row-item:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: var(--glass-border);
+}
+
+/* Held hidden until the row is hovered (or starting), so a long list does not
+   read as a column of little play buttons. */
+.ys-row-mark { grid-column: 1; display: grid; place-items: center; color: var(--ink-faint); opacity: 0; transition: opacity 120ms ease; }
+.ys-row-mark svg { width: 13px; height: 13px; }
+.ys-row-item:hover .ys-row-mark { color: var(--accent-color); opacity: 1; }
+
+/* The row you just tapped, held lit while YouTube swaps its player bar — the
+   click reads as registered instead of as a dropped input. */
+.ys-row-item.ys-starting {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: var(--glass-border);
+}
+
+.ys-row-item.ys-starting .ys-row-mark {
+  color: var(--accent-color);
+  opacity: 1;
+  animation: ys-pulse 0.85s ease-in-out infinite;
+}
+
+/* Row-shaped placeholders for a page that is still loading. */
+.ys-row-item.ys-skeleton { pointer-events: none; }
+.ys-row-item.ys-skeleton .ys-row-title,
+.ys-row-item.ys-skeleton .ys-row-sub,
+.ys-row-item.ys-skeleton .ys-row-meta { color: var(--ink-faint); }
+
+.ys-row-art {
+  grid-column: 2;
+  width: 38px;
+  height: 38px;
+  border-radius: 7px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.ys-row-art img { width: 100%; height: 100%; object-fit: cover; }
+
+.ys-row-title {
+  grid-column: 3;
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* No subtitle on this row: reclaim its column so the title is not ellipsized
+   against empty space. */
+.ys-row-item.ys-row-bare .ys-row-title { grid-column: 3 / 5; }
+
+.ys-row-sub {
+  grid-column: 4;
+  font-size: 12px;
+  color: var(--ink-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Empty subtitle takes no cell, so the title span above owns that column. */
+.ys-row-sub:empty { display: none; }
+
+.ys-row-meta {
+  grid-column: 5;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------------------
+   Add-to-playlist picker
+   --------------------------------------------------------------------------- */
+.ys-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 24;
+  display: none;
+  place-items: center;
+  background: rgba(3, 5, 10, 0.55);
+  backdrop-filter: blur(8px);
+}
+
+.ys-picker-backdrop.open { display: grid; }
+
+.ys-picker {
+  width: min(460px, 90vw);
+  max-height: min(560px, 80vh);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border-radius: 22px;
+  background: var(--panel-bg-strong);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--depth);
+  backdrop-filter: blur(calc(var(--ys-glass-blur) * 1.5)) saturate(170%);
+}
+
+.ys-picker-title { font-size: 16px; font-weight: 640; }
+
+.ys-picker-sub {
+  font-size: 12.5px;
+  color: var(--ink-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ys-picker-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
+
+.ys-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ys-picker-item svg { width: 15px; height: 15px; color: var(--ink-faint); flex: none; }
+.ys-picker-item:hover { background: rgba(255, 255, 255, 0.12); border-color: var(--glass-border); }
+.ys-picker-foot { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* ---------------------------------------------------------------------------
+   Static backdrop frame
+   The poster is what the app opens with: one decoded image instead of a
+   running video decoder. Video mode fades the clips in over it.
+   --------------------------------------------------------------------------- */
+#ys-bg .ys-poster {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  opacity: 0;
+  transition: opacity 1.1s ease;
+}
+
+#ys-bg .ys-poster.on { opacity: 1; }
+
+/* ---------------------------------------------------------------------------
+   Right-click menu on a song
+   Same glass as the picker, but it appears where the pointer is, so it has to
+   stay small and stay inside the window.
+   --------------------------------------------------------------------------- */
+.ys-menu {
+  position: fixed;
+  z-index: 26;
+  min-width: 232px;
+  max-width: 300px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px;
+  border-radius: 16px;
+  background: var(--panel-bg-strong, var(--glass-bg-strong));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--depth);
+  backdrop-filter: blur(var(--ys-glass-blur)) saturate(170%);
+  -webkit-backdrop-filter: blur(var(--ys-glass-blur)) saturate(170%);
+  animation: ys-menu-in 0.16s ease-out;
+}
+
+@keyframes ys-menu-in {
+  from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+
+.ys-menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px 8px;
+  border-bottom: 1px solid var(--glass-border);
+  margin-bottom: 4px;
+}
+
+.ys-menu-title {
+  font-size: 13px;
+  font-weight: 620;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ys-menu-sub {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ys-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ys-menu-item svg { width: 15px; height: 15px; color: var(--ink-faint); flex: none; }
+
+.ys-menu-item:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: var(--glass-border);
+}
+
+.ys-menu-item:hover svg { color: var(--accent-color); }
+
+.ys-menu-item .ys-btn-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------------------------------------------------------------------------
+   First-run welcome card
+   --------------------------------------------------------------------------- */
+.ys-welcome-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 26px;
+  background: rgba(4, 6, 12, 0.55);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  opacity: 0;
+  transition: opacity 0.35s ease;
+}
+
+.ys-welcome-backdrop.open { opacity: 1; }
+
+.ys-welcome-backdrop.closing {
+  opacity: 0;
+  transition: opacity 0.4s ease;
+}
+
+.ys-welcome {
+  width: min(660px, 100%);
+  max-height: calc(100vh - 52px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 26px 28px;
+  border-radius: 26px;
+  background: var(--panel-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--depth);
+  backdrop-filter: blur(var(--ys-glass-blur)) saturate(165%);
+  -webkit-backdrop-filter: blur(var(--ys-glass-blur)) saturate(165%);
+  color: var(--ink);
+}
+
+.ys-welcome-eyebrow {
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--accent-color);
+}
+
+.ys-welcome-title {
+  margin: 0;
+  font-size: 25px;
+  font-weight: 660;
+  line-height: 1.2;
+}
+
+.ys-welcome-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: ys-step;
+}
+
+.ys-welcome-step {
+  position: relative;
+  padding: 12px 14px 12px 46px;
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--glass-border);
+  counter-increment: ys-step;
+}
+
+.ys-welcome-step::before {
+  content: counter(ys-step);
+  position: absolute;
+  left: 13px;
+  top: 12px;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 660;
+  color: #061018;
+  background: linear-gradient(120deg, var(--accent-color), var(--accent-2));
+}
+
+.ys-welcome-step-title { font-size: 14px; font-weight: 620; }
+
+.ys-welcome-step-detail {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-dim);
+}
+
+.ys-welcome-why {
+  padding: 12px 14px;
+  border-radius: 15px;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-dim);
+}
+
+.ys-welcome-foot { display: flex; gap: 10px; justify-content: flex-end; }
+
+.ys-welcome-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 13px;
+  border: 1px solid var(--glass-border);
+  background: color-mix(in srgb, var(--glass-bg-strong) 60%, transparent);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.ys-welcome-btn svg { width: 15px; height: 15px; }
+
+.ys-welcome-btn.primary {
+  border-color: transparent;
+  color: #061018;
+  background: linear-gradient(120deg, var(--accent-color), var(--accent-2));
+}
+
+.ys-welcome-btn:hover { transform: translateY(-1px); }
+
+/* ---------------------------------------------------------------------------
+   Settings: the "bring your own" guide
+   --------------------------------------------------------------------------- */
+.ys-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 14px 0 6px;
+  padding: 14px 16px;
+  border-radius: 18px;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.ys-guide-title { font-size: 13.5px; font-weight: 640; }
+
+.ys-guide-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin: 0;
+  padding: 0 0 0 18px;
+  list-style: decimal;
+}
+
+.ys-guide-step { font-size: 12.5px; line-height: 1.5; color: var(--ink-dim); }
+.ys-guide-step::marker { color: var(--accent-color); }
+
+/* ---------------------------------------------------------------------------
+   Scrollbars
+   --------------------------------------------------------------------------- */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.26); }
+::-webkit-scrollbar-track { background: transparent; }

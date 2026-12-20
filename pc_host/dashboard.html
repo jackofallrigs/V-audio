@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WPAudio &mdash; PC Host</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #232a33; --ink: #e6edf3;
+    --dim: #8b949e; --accent: #4c8dff; --ok: #3fb950; --warn: #d29922; --bad: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.5 ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+    padding: 18px 22px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  h1 { font-size: 17px; margin: 0; letter-spacing: .3px; }
+  header .sub { color: var(--dim); font-size: 13px; }
+  main { padding: 22px; display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); max-width: 1100px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .1em; color: var(--dim); margin: 0 0 12px; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 14px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+  .row:last-child { border-bottom: 0; }
+  .row label { color: var(--dim); font-size: 13px; }
+  .val { font-variant-numeric: tabular-nums; font-weight: 600; }
+  select, input[type="number"] {
+    background: #0b0f14; color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 9px; font: inherit; min-width: 130px;
+  }
+  input[type="range"] { accent-color: var(--accent); min-width: 160px; height: 28px; }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .on { background: rgba(63,185,80,.15); color: var(--ok); }
+  .off { background: rgba(139,148,158,.15); color: var(--dim); }
+  button {
+    background: #2f6bd8; color: #fff; border: 0; border-radius: 8px;
+    padding: 9px 18px; font: inherit; font-weight: 600; cursor: pointer; min-height: 36px;
+  }
+  button:hover { background: #3a79e8; }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--ink); }
+  .bar { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+  #note { font-size: 13px; color: var(--warn); min-height: 20px; margin-top: 10px; }
+  #log { font: 12px/1.6 ui-monospace, Consolas, monospace; color: var(--dim); white-space: pre-wrap; max-height: 190px; overflow: auto; }
+  .wide { grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>WPAudio PC Host</h1>
+  <span class="sub" id="ident">connecting&hellip;</span>
+  <span class="bar"><button class="ghost" id="restart">Apply &amp; restart capture</button></span>
+</header>
+
+<main>
+  <section class="card">
+    <h2>Status</h2>
+    <div class="row"><label>Phone</label><span id="client"><span class="pill off">waiting</span></span></div>
+    <div class="row"><label>Capture device</label><span class="val" id="device">&ndash;</span></div>
+    <div class="row"><label>Packets / sec</label><span class="val" id="pps">&ndash;</span></div>
+    <div class="row"><label>Bitrate</label><span class="val" id="bitrate">&ndash;</span></div>
+    <div class="row"><label>Round-trip latency</label><span class="val" id="latency">&ndash;</span></div>
+    <div class="row"><label>Ports (stream / control / discovery)</label><span class="val" id="ports">&ndash;</span></div>
+  </section>
+
+  <section class="card">
+    <h2>Capture settings</h2>
+    <div class="row"><label for="device_index">Loopback device</label>
+      <select id="device_index"></select></div>
+    <div class="row"><label for="sample_rate">Sample rate</label>
+      <select id="sample_rate">
+        <option value="48000">48000 Hz</option>
+        <option value="44100">44100 Hz</option>
+      </select></div>
+    <div class="row"><label for="frame_ms">Frame size</label>
+      <select id="frame_ms">
+        <option value="5">5 ms</option>
+        <option value="10">10 ms</option>
+        <option value="20">20 ms</option>
+      </select></div>
+    <div class="row"><label for="host_gain_db">PC output gain <span id="gainval">0 dB</span></label>
+      <input type="range" id="host_gain_db" min="-24" max="12" step="0.5"></div>
+    <div class="row"><label for="send_when_idle">Broadcast while no phone is connected</label>
+      <select id="send_when_idle"><option value="true">Yes</option><option value="false">No</option></select></div>
+    <div class="bar"><button id="save">Save</button></div>
+    <div id="note"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>Host log (last 60 lines)</h2>
+    <div id="log">&ndash;</div>
+  </section>
+</main>
+
+<script>
+const NUM = ["device_index", "sample_rate", "frame_ms", "host_gain_db"];
+let dirty = false;
+
+function escapeHtml(v) {
+  return String(v).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+function setText(id, v) { document.getElementById(id).textContent = v; }
+
+async function refresh() {
+  let s;
+  try { s = await api("/api/status"); } catch (e) { setText("ident", "host is not reachable"); return; }
+  setText("ident", `${s.hostname} · ${s.ip}`);
+  document.getElementById("ident").textContent = `${s.hostname} · ${s.ip}`;
+  setText("device", s.device);
+  setText("pps", s.pps.toFixed(1));
+  setText("bitrate", s.bitrate_kbps.toFixed(1) + " kbps");
+  setText("latency", s.latency_ms == null ? "n/a" : s.latency_ms.toFixed(1) + " ms");
+  setText("ports", `${s.ports.stream} / ${s.ports.control} / ${s.ports.discovery}`);
+  document.getElementById("client").innerHTML = s.connected
+    ? `<span class="pill on">connected · ${escapeHtml(s.client_addr)}</span>`
+    : `<span class="pill off">waiting</span>`;
+  if (!dirty) {
+    const sel = document.getElementById("device_index");
+    if (sel.options.length !== s.devices.length) {
+      sel.innerHTML = "";
+      s.devices.forEach(d => {
+        const o = document.createElement("option");
+        o.value = d.index;
+        o.textContent = `${d.name} (${d.rate} Hz)`;
+        sel.appendChild(o);
+      });
+    }
+    ["device_index", "sample_rate", "frame_ms", "host_gain_db"].forEach(k => {
+      const el = document.getElementById(k);
+      if (document.activeElement !== el) el.value = s.settings[k];
+    });
+    document.getElementById("send_when_idle").value = String(s.settings.send_when_idle);
+    setText("gainval", s.settings.host_gain_db + " dB");
+  }
+  document.getElementById("log").textContent = s.log.join("\n") || "(no log yet)";
+}
+
+["device_index", "sample_rate", "frame_ms", "send_when_idle"].forEach(k => {
+  document.getElementById(k).addEventListener("change", () => { dirty = true; });
+});
+document.getElementById("host_gain_db").addEventListener("input", e => {
+  dirty = true;
+  setText("gainval", e.target.value + " dB");
+});
+
+async function save() {
+  const body = {};
+  NUM.forEach(k => body[k] = Number(document.getElementById(k).value));
+  body.send_when_idle = document.getElementById("send_when_idle").value === "true";
+  let r;
+  try { r = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); }
+  catch (e) { setText("note", "could not reach the host"); return; }
+  const bad = Object.entries(r.rejected || {});
+  document.getElementById("note").textContent = bad.length
+    ? bad.map(([k, v]) => `${k}: ${v}`).join("; ")
+    : (Object.keys(r.applied || {}).length ? "Saved." : "Nothing changed.");
+  dirty = false;
+  refresh();
+}
+
+async function restart() {
+  await api("/api/restart", { method: "POST" });
+  document.getElementById("note").textContent = "Capture restarted with the current settings.";
+  refresh();
+}
+
+document.getElementById("save").addEventListener("click", save);
+document.getElementById("restart").addEventListener("click", restart);
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

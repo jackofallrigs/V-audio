@@ -1,0 +1,16 @@
+/* V audio — "cyberpunk-rain" starter theme.
+   Violet night sky, neon magenta glass, cyan downpour.
+   Vencord-style: plain CSS, hot-reloaded the moment you save it.
+   Optional: set --bg-video: "clip.mp4"; to pin a background loop to this theme. */
+:root {
+  --sky-top: #0a0616;
+  --sky-bottom: #221036;
+  --glass-bg: rgba(12, 8, 24, 0.58);
+  --glass-bg-strong: rgba(7, 4, 16, 0.76);
+  --glass-border: rgba(255, 64, 220, 0.3);
+  --glass-blur: 22px;
+  --accent-color: #ff3ec8;
+  --accent-2: #b39bff;
+  --rain-color: rgba(0, 240, 255, 0.35);
+  --lightning-color: #7df9ff;
+}
