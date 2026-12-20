@@ -28,7 +28,7 @@ android/local.properties
 android/keystore.properties
 android/*.jks
 android/**/*.apk
-android/morning-verify.log
+android/*.log
 android/captures/
 
 # --- pc_host (wireless hub) ---
@@ -38,6 +38,8 @@ pc_host/bridge.json
 pc_host/cmd.json
 pc_host/*.v2migrated
 pc_host/smoke_*.txt
+pc_host/*.log
+pc_host/_*.py
 
 # --- hard safety net: never commit session cookies or signing keys ---
 session*.json
