@@ -29,6 +29,9 @@ object SettingsKeys {
     val GAIN_DB = floatPreferencesKey("gain_db")
     /** One-time bump of the buffer for settings saved under the old 10-200 ms slider. */
     val JITTER_MIGRATED = booleanPreferencesKey("jitter_migrated_v2")
+    /** One-time lowering of the old 320 ms default buffer (latency fix, see
+     *  migrateJitterLatency below). */
+    val JITTER_LATENCY_MIGRATED = booleanPreferencesKey("jitter_latency_migrated_v3")
     /** Playback source: "local" = the phone's hidden YouTube Music engine,
      *  "pc" = the wireless stream from the desktop V app. Default "local". */
     val SOURCE_MODE = stringPreferencesKey("source_mode")
@@ -47,7 +50,10 @@ data class Settings(
     val hostIp: String = "",
     /** TCP control port on the PC (the handshake/latency channel), default 9100. */
     val hostPort: Int = 9100,
-    val jitterMs: Int = 320,
+    /** Jitter-buffer / delay target in ms. 60 ms keeps lip-sync tight on a LAN;
+     *  the adaptive buffer still rises under real jitter, and the settings
+     *  slider (20-1000 ms) lets users trade delay for robustness. */
+    val jitterMs: Int = 60,
     val autoReconnect: Boolean = true,
     val routing: String = "stereo",
     val sampleRate: Int = 48000,
@@ -64,7 +70,7 @@ data class Settings(
         fun from(prefs: Preferences): Settings = Settings(
             hostIp = prefs[SettingsKeys.HOST_IP] ?: "",
             hostPort = prefs[SettingsKeys.HOST_PORT] ?: 9100,
-            jitterMs = (prefs[SettingsKeys.JITTER_MS] ?: 320).coerceIn(20, 1000),
+            jitterMs = (prefs[SettingsKeys.JITTER_MS] ?: 60).coerceIn(20, 1000),
             autoReconnect = prefs[SettingsKeys.AUTO_RECONNECT] ?: true,
             routing = prefs[SettingsKeys.ROUTING] ?: "stereo",
             sampleRate = prefs[SettingsKeys.SAMPLE_RATE] ?: 48000,
@@ -94,6 +100,26 @@ suspend fun migrateJitter(ds: DataStore<Preferences>) {
         }
     } else {
         ds.edit { p -> p[SettingsKeys.JITTER_MIGRATED] = true }
+    }
+}
+
+/**
+ * One-time latency fix: the old 320 ms default made lip-sync miss by roughly
+ * 0.4 s on a clean LAN, and the ±0.5% PI trim needs ~a minute to drain a fat
+ * buffer. Lower a stored value that is *still* the old default — anyone who
+ * deliberately picked another value keeps it (the slider still goes to 1000).
+ */
+suspend fun migrateJitterLatency(ds: DataStore<Preferences>) {
+    val prefs = ds.data.first()
+    if (prefs[SettingsKeys.JITTER_LATENCY_MIGRATED] == true) return
+    val stored = prefs[SettingsKeys.JITTER_MS] ?: 60
+    if (stored == 320) {
+        ds.edit { p ->
+            p[SettingsKeys.JITTER_MS] = 60
+            p[SettingsKeys.JITTER_LATENCY_MIGRATED] = true
+        }
+    } else {
+        ds.edit { p -> p[SettingsKeys.JITTER_LATENCY_MIGRATED] = true }
     }
 }
 

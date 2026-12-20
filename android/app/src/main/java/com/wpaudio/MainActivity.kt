@@ -58,6 +58,7 @@ import com.wpaudio.data.Settings
 import com.wpaudio.data.isBatteryPromptShown
 import com.wpaudio.data.markBatteryPromptShown
 import com.wpaudio.data.migrateJitter
+import com.wpaudio.data.migrateJitterLatency
 import com.wpaudio.data.readSettings
 import com.wpaudio.data.settingsDataStore
 import com.wpaudio.data.settingsFlow
@@ -868,8 +869,12 @@ class MainActivity : ComponentActivity() {
         YtmEngine.attachHiddenHost(this)
         setContent {
             val scope = rememberCoroutineScope()
-            // Raise a buffer that was saved under the old 10-200 ms slider once.
-            LaunchedEffect(Unit) { migrateJitter(settingsDataStore) }
+            // One-time settings migrations: raise a buffer saved under the old
+            // 10-200 ms slider, then lower the old 320 ms default for latency.
+            LaunchedEffect(Unit) {
+                migrateJitter(settingsDataStore)
+                migrateJitterLatency(settingsDataStore)
+            }
             val settings by settingsFlow(settingsDataStore).collectAsState(initial = Settings())
             // The service is started unbound, so it publishes link state through
             // ConnectionState; observing it here is what makes the badge update.

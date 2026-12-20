@@ -26,6 +26,7 @@ import androidx.datastore.preferences.core.Preferences
 import com.wpaudio.audio.ClockPi
 import com.wpaudio.audio.DspPass
 import com.wpaudio.audio.JitterBuffer
+import com.wpaudio.data.migrateJitterLatency
 import com.wpaudio.data.readSettings
 import com.wpaudio.data.settingsDataStore
 import com.wpaudio.dsp.ChannelMode
@@ -93,7 +94,13 @@ class AudioStreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (streaming) return START_STICKY
 
-        val settings = runBlocking { readSettings(dataStore) }
+        val settings = runBlocking {
+            // One-time: lower the old 320 ms default buffer *before* it is
+            // read, so a background-updated service never streams with the
+            // fat buffer even if the app UI was never opened (idempotent).
+            migrateJitterLatency(dataStore)
+            readSettings(dataStore)
+        }
         if (settings.hostIp.isBlank()) {
             ConnectionState.failed("", 0, "No host set")
             stopSelf()
@@ -155,7 +162,7 @@ class AudioStreamService : Service() {
                 ConnectionState.connecting(req.hostIp, req.hostPort)
                 Log.w(TAG, "reconnect: retrying in ${backoffMs}ms")
                 Thread.sleep(backoffMs)
-                backoffMs = min(backoffMs * 2, 30_000L)
+                backoffMs = min(backoffMs * 2, 15_000L)  // spec: reconnect backoff caps at 15s
                 continue
             }
             backoffMs = 1000L
@@ -235,8 +242,6 @@ class AudioStreamService : Service() {
         val outChannels = if (mode == ChannelMode.STEREO || mode == ChannelMode.SWAP) 2 else 1
         val rate = streamClient.negotiatedSampleRate
         val frameMs = streamClient.negotiatedFrameMs
-        // Input frames from the host are always stereo int16.
-        val inputFrameBytes = (rate.toLong() * frameMs / 1000 * 4).toInt().coerceAtLeast(4)
 
         val channelConfig = if (outChannels == 2) AudioFormat.CHANNEL_OUT_STEREO
                             else AudioFormat.CHANNEL_OUT_MONO
@@ -273,7 +278,13 @@ class AudioStreamService : Service() {
         audioTrack = track
 
         val jb = JitterBuffer(
-            frameBytes = inputFrameBytes,
+            // frameBytes is the interleaved CHANNEL STRIDE (channels x 2 B)
+            // that the PLC fade walks samples by -- not the whole-frame size.
+            // Host input is always stereo int16, so the stride is 4. Passing
+            // the full frame byte count made the fade compute 960 channels and
+            // a 1-sample ramp: concealed bursts played unfaded and the frame
+            // that filled the gap was muted to silence.
+            frameBytes = 4,
             sampleRate = rate,
             expectedFrameMs = frameMs.toFloat(),
             initialTargetMs = req.jitterMs,
@@ -315,8 +326,9 @@ class AudioStreamService : Service() {
                 val now = SystemClock.elapsedRealtime()
                 if (!primed) {
                     if (jb.heldFrames < preRollFrames) {
-                        if (now > preRollDeadline) primed = true  // idle host: start anyway
-                        else { Thread.sleep(10); continue }
+                        // Buffer not pre-rolled yet: keep waiting, unless the
+                        // host is idle past the pre-roll deadline (start anyway).
+                        if (now <= preRollDeadline) { Thread.sleep(10); continue }
                     }
                     primed = true
                     track.play()
