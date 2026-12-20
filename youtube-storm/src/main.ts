@@ -247,6 +247,28 @@ let tray: Tray | null = null;
 let themes: ThemeEngine | null = null;
 let widgetMode = false;
 
+// ---------------------------------------------------------------------------
+// Single instance — "V" owns the system audio capture device, registers the
+// Control+Shift+W global shortcut and can start the pc_host wireless hub on
+// fixed ports (dashboard 8765, control 9100). A second copy would fight the
+// first over all of these, so only one instance may run: a later launch asks
+// the running one to surface its window and then exits quietly.
+// ---------------------------------------------------------------------------
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    } else {
+      // The window had been sunk to the tray; bring it back.
+      createWindow();
+    }
+  });
+}
+
 // 1x1 transparent PNG so the tray icon is never empty on Windows.
 const TRAY_ICON =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -441,6 +463,9 @@ function registerBackgroundProtocol(): void {
 }
 
 function createWindow(): void {
+  // Idempotent: a second instance launched during startup (or any double call)
+  // must not stack a competing window on top of the one that already exists.
+  if (win) return;
   win = new BrowserWindow({
     ...FULL_SIZE,
     frame: false,
@@ -831,6 +856,9 @@ function watchGpu(): void {
 }
 
 app.whenReady().then(async () => {
+  // A losing second instance is already quitting (see the single-instance lock
+  // above): skip window/tray/shortcut setup so nothing spawns just to die.
+  if (!gotTheLock) return;
   // Must be registered before any page loads: this is what lets the https
   // YouTube document play the user's local clips at all.
   registerBackgroundProtocol();
