@@ -66,7 +66,7 @@
   </section>
 
   <section class="card">
-    <h2>Capture settings</h2>
+    <h2>Capture</h2>
     <div class="row"><label for="device_index">Loopback device</label>
       <select id="device_index"></select></div>
     <div class="row"><label for="sample_rate">Sample rate</label>
@@ -74,6 +74,10 @@
         <option value="48000">48000 Hz</option>
         <option value="44100">44100 Hz</option>
       </select></div>
+  </section>
+
+  <section class="card">
+    <h2>Streaming</h2>
     <div class="row"><label for="frame_ms">Frame size</label>
       <select id="frame_ms">
         <option value="5">5 ms</option>
@@ -84,6 +88,12 @@
       <input type="range" id="host_gain_db" min="-24" max="12" step="0.5"></div>
     <div class="row"><label for="send_when_idle">Broadcast while no phone is connected</label>
       <select id="send_when_idle"><option value="true">Yes</option><option value="false">No</option></select></div>
+  </section>
+
+  <section class="card">
+    <h2>Advanced</h2>
+    <div class="row"><label for="verbose">Verbose logging</label>
+      <select id="verbose"><option value="false">No</option><option value="true">Yes</option></select></div>
     <div class="bar"><button id="save">Save</button></div>
     <div id="note"></div>
   </section>
@@ -138,12 +148,13 @@ async function refresh() {
       if (document.activeElement !== el) el.value = s.settings[k];
     });
     document.getElementById("send_when_idle").value = String(s.settings.send_when_idle);
+    document.getElementById("verbose").value = String(s.settings.verbose);
     setText("gainval", s.settings.host_gain_db + " dB");
   }
   document.getElementById("log").textContent = s.log.join("\n") || "(no log yet)";
 }
 
-["device_index", "sample_rate", "frame_ms", "send_when_idle"].forEach(k => {
+["device_index", "sample_rate", "frame_ms", "send_when_idle", "verbose"].forEach(k => {
   document.getElementById(k).addEventListener("change", () => { dirty = true; });
 });
 document.getElementById("host_gain_db").addEventListener("input", e => {
@@ -155,6 +166,7 @@ async function save() {
   const body = {};
   NUM.forEach(k => body[k] = Number(document.getElementById(k).value));
   body.send_when_idle = document.getElementById("send_when_idle").value === "true";
+  body.verbose = document.getElementById("verbose").value === "true";
   let r;
   try { r = await api("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); }
   catch (e) { setText("note", "could not reach the host"); return; }
