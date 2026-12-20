@@ -98,10 +98,14 @@ object NsdDiscovery {
         }
 
         return try {
-            nsd.discoverServices(SERVICE_TYPE, 0, listener)
+            // The second argument of this overload is the protocol, not flags:
+            // passing 0 throws IllegalArgumentException("Unsupported protocol").
+            nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
             Session(nsd, listener)
-        } catch (e: IllegalStateException) {
-            Log.w(TAG, "discoverServices rejected", e)
+        } catch (e: Exception) {
+            // Any NSD failure degrades gracefully: broadcast discovery and
+            // manual IP entry still work, so never crash the app over this.
+            Log.w(TAG, "discoverServices failed; falling back to broadcast", e)
             null
         }
     }
