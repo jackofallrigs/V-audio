@@ -81,9 +81,10 @@ enum class SessionState { UNKNOWN, LOGGED_IN, LOGGED_OUT }
  * the WebView is attached to a 1x1 alpha-0 INVISIBLE host in the window so the
  * page keeps rendering; audio/JS survive either way, but INVISIBLE is safer.
  *
- * Login: [setLoginVisible] surfaces the same WebView full-size in the UI so
- * the user can complete Google sign-in; cookies persist in the WebView cookie
- * manager. Afterwards [session] is re-probed automatically.
+ * Login: Google rejects sign-in inside embedded WebViews ("This browser or
+ * app may not be secure"), so the form is handed to a Chrome Custom Tab and
+ * the engine session arrives via [importSessionFromFile] cookie injection.
+ * Afterwards [session] is re-probed automatically.
  */
 object YtmEngine {
 
@@ -93,8 +94,9 @@ object YtmEngine {
     // Direct interactive Google form with the continue target set to YouTube
     // Music. The old music.youtube.com/signin link bounced through a passive
     // flow that a cookie-less WebView loops on forever; this page waits for
-    // the user and lands back on YTM after sign-in.
-    private const val SIGNIN_URL =
+    // the user and lands back on YTM after sign-in. Public: MainActivity
+    // opens it in a Chrome Custom Tab, since embedded WebViews are blocked.
+    const val SIGNIN_URL =
         "https://accounts.google.com/v3/signin/identifier" +
             "?continue=https%3A%2F%2Fmusic.youtube.com%2F" +
             "&hl=en&service=youtube&flowName=GlifWebSignIn&flowEntry=ServiceLogin"
@@ -114,9 +116,6 @@ object YtmEngine {
 
     private val _session = MutableStateFlow(SessionState.UNKNOWN)
     val session: StateFlow<SessionState> = _session.asStateFlow()
-
-    private val _loginVisible = MutableStateFlow(false)
-    val loginVisible: StateFlow<Boolean> = _loginVisible.asStateFlow()
 
     /** True once attach() has created the WebView and it is loading. */
     val isAttached: Boolean get() = webView != null
@@ -194,12 +193,9 @@ object YtmEngine {
                 // A cookie-less WebView gets bounced between music.youtube.com
                 // and accounts.google.com forever (neither side ever sets the
                 // signed-out cookie). Detect the fast ping-pong and freeze on
-                // the interactive sign-in form instead; the probe reads that
-                // page as signed-out and the sign-in card works from there.
+                // the sign-in form so the probe reads a stable signed-out page.
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (url != null && url.contains("accounts.google.com") &&
-                    !_loginVisible.value
-                ) {
+                if (url != null && url.contains("accounts.google.com")) {
                     if (now - lastGoogleLoad < 20000L) {
                         lastGoogleLoad = 0L
                         Log.i(TAG, "sign-in redirect loop detected; freezing on sign-in form")
@@ -302,7 +298,6 @@ object YtmEngine {
     @Synchronized
     fun shutdown() {
         polling.set(false)
-        _loginVisible.value = false
         val wv = _webView
         _webView = null
         attached.set(false)
@@ -551,69 +546,8 @@ object YtmEngine {
     }
 
     // ---------------------------------------------------------------------
-    // Login flow
+    // Session import (the only engine sign-in path left)
     // ---------------------------------------------------------------------
-
-    /**
-     * Surface (true) or hide (false) the engine WebView for Google sign-in.
-     * When shown, the activity's login overlay embeds [webView] full-size;
-     * when hidden, the WebView returns to its 1x1 invisible host and the
-     * session state is re-probed.
-     */
-    fun setLoginVisible(visible: Boolean) {
-        val wv = _webView ?: return
-        // Detach the WebView and flip the visibility flag in the SAME ordered
-        // step. The overlay's AndroidView re-adds this WebView, so flipping the
-        // flag from a separate post let recomposition win the race and crash
-        // with "child already has a parent".
-        val apply = {
-            if (visible) {
-                // Take the WebView out of the hidden host; the AndroidView
-                // overlay will attach it to the login screen.
-                runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
-                // The hidden host parks this WebView at alpha 0 so nothing
-                // draws behind the UI; bring it back to full visibility now
-                // that the login overlay owns it, otherwise the sign-in form
-                // renders invisible and the overlay looks empty.
-                wv.alpha = 1f
-                wv.visibility = android.view.View.VISIBLE
-                // Only navigate to the sign-in page when we are not confidently
-                // logged in; otherwise we would reload and cut playback.
-                if (_session.value != SessionState.LOGGED_IN) wv.loadUrl(SIGNIN_URL)
-                _loginVisible.value = true
-            } else {
-                _loginVisible.value = false
-                // The overlay disposes its AndroidView a frame later; put the
-                // WebView back after that.
-                mainHandler.postDelayed({
-                    val host = hiddenHost
-                    if (host != null && _webView === wv) {
-                        runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
-                        runCatching { host.addView(wv, ViewGroup.LayoutParams(1, 1)) }
-                        wv.alpha = 0f
-                        host.visibility = android.view.View.INVISIBLE
-                        // After the overlay closes the browser may still sit on
-                        // the Google page or youtube.com home; take it back to
-                        // YouTube Music so the engine page exists. Never reload
-                        // while logged in (would cut playback).
-                        val u = wv.url.orEmpty()
-                        if (_session.value != SessionState.LOGGED_IN &&
-                            !u.startsWith(ENGINE_URL)
-                        ) {
-                            wv.loadUrl(ENGINE_URL)
-                        }
-                    }
-                }, 350)
-                // Re-probe the session so the UI drops the sign-in card.
-                probeSession()
-            }
-        }
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-            apply()
-        } else {
-            mainHandler.post(apply)
-        }
-    }
 
     /**
      * Google refuses sign-in inside embedded browsers ("This browser or app
@@ -675,11 +609,6 @@ object YtmEngine {
         Log.i(TAG, "session import: injected $set/${arr.length()} cookies from session.json")
         _webView?.post { _webView?.loadUrl(ENGINE_URL) }
         return set
-    }
-
-    /** Helper: load the sign-in URL explicitly (unused by default flow). */
-    fun loadSignIn() {
-        _webView?.loadUrl(SIGNIN_URL)
     }
 
     /** Album-art byte fetch helper (for future history snapshots). */

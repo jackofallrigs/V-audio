@@ -100,7 +100,7 @@ fun SignInCard(onSignIn: () -> Unit, modifier: Modifier = Modifier) {
             Spacer(Modifier.height(4.dp))
             Text(
                 text = "Your playlists, library and queue need a Google account. " +
-                    "Sign in once — the session is kept on this phone.",
+                    "Sign-in opens in your browser — Google blocks sign-in forms inside apps.",
                 fontSize = 12.sp,
                 color = Color.White.copy(alpha = 0.6f)
             )

@@ -1,13 +1,16 @@
 package com.wpaudio
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -83,6 +86,16 @@ import com.wpaudio.ui.Tab
 import kotlinx.coroutines.launch
 
 /**
+ * Google rejects sign-in inside embedded WebViews ("This browser or app may
+ * not be secure"), so sign-in hands off to a Chrome Custom Tab — a real
+ * browser tab Google accepts. The engine session itself still arrives via
+ * Settings > Import session; cookies cannot cross over from the browser.
+ */
+private fun launchSignInTab(ctx: Context) {
+    CustomTabsIntent.Builder().build().launchUrl(ctx, Uri.parse(YtmEngine.SIGNIN_URL))
+}
+
+/**
  * V audio main screen — neon pinkish-purple glassmorphism, mirroring the
  * desktop V player: album-art (or custom-image) backdrop, gradient "V audio"
  * wordmark with search + settings gear, connection status badge, a
@@ -112,7 +125,6 @@ fun MainActivityScreen(
     val local = settings.sourceMode == "local"
     val engineNp by YtmEngine.nowPlaying.collectAsState()
     val session by YtmEngine.session.collectAsState()
-    val loginVisible by YtmEngine.loginVisible.collectAsState()
 
     // Scraped content for the local tabs (library / shelves / queue / search).
     var libPlaylists by remember { mutableStateOf<List<BridgeCard>>(emptyList()) }
@@ -302,7 +314,7 @@ fun MainActivityScreen(
                             onTransport = onTransport,
                             onLike = onLike,
                             onOpenCard = onOpenCard,
-                            onSignIn = { YtmEngine.setLoginVisible(true) },
+                            onSignIn = { launchSignInTab(ctx) },
                             emptyHint = "No playlists found yet. Sign in or open the Library tab to browse.",
                             shuffleOn = engineNp.shuffleOn,
                             repeatMode = engineNp.repeatMode,
@@ -406,55 +418,6 @@ fun MainActivityScreen(
         }
     }
 
-    // Google sign-in overlay: surfaces the engine WebView full-size so the
-    // user can complete login; closing it hides the WebView again.
-    if (loginVisible) {
-        val wv = YtmEngine.webView
-        if (wv != null) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0xF00A0314))
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Sign in to YouTube Music",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(Brush.linearGradient(listOf(Color(0x66FF007F), Color(0x339D00FF))))
-                            .clickable { YtmEngine.setLoginVisible(false) }
-                            .padding(horizontal = 18.dp, vertical = 10.dp)
-                    ) {
-                        Text("Done", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    }
-                }
-                androidx.compose.ui.viewinterop.AndroidView(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    factory = {
-                        // The WebView is reused between the hidden 1x1 host and
-                        // this overlay; detach it first or Compose's addView
-                        // throws "child already has a parent" on re-insertion.
-                        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-                        wv
-                    }
-                ) {}
-            }
-        }
-    }
-
     // Glassmorphic settings drawer/bottom sheet — connection controls + backgrounds.
     if (settingsOpen) {
         SettingsDrawer(
@@ -480,7 +443,7 @@ fun MainActivityScreen(
             },
             onSignIn = {
                 settingsOpen = false
-                YtmEngine.setLoginVisible(true)
+                launchSignInTab(ctx)
             },
             onImportSession = {
                 val n = YtmEngine.importSessionFromFile()
