@@ -18,10 +18,10 @@ causes that v2 fixes).
 - The shipped probes `pc_host/selftest.py` and `pc_host/lantest.py` speak **v1**
   (`{"hello":…}`). They prove basic discovery/handshake/ping and v1 fallback —
   they do **not** exercise the v2 pipeline. Use the v2-specific steps below for that.
-- **pps caveat:** read packet-rate from host telemetry/logs, *not* from a
-  rapidly-polled `/api/status`. The status endpoint shares a destructive delta
-  counter with the telemetry thread, so HTTP polling under-reports pps. Cosmetic
-  only — the stream itself is unaffected. (Known bug, §7.)
+- **pps note:** the old destructive-delta-counter bug (rapid `/api/status` polling
+  under-reporting pps) is fixed — `status()` is now a pure read and telemetry
+  solely owns the rate computation (d6ba44c). Live check 2026-12-20: five rapid
+  polls of the running host all reported a stable 100.0 pps at frame_ms=10.
 
 ---
 
@@ -134,8 +134,9 @@ causes that v2 fixes).
 - [ ] **PLC:** a seq gap of N emits N concealed frames (previous payload repeated with
       a 5 ms raised-cosine fade at both edges) — audible continuity, no clicks;
       flag bit0 set so telemetry distinguishes PLC from host silence.
-- [ ] **Adaptive jitter buffer:** target = clamp(2 × p95(jitter) + frame_ms, 40, 400);
-      servoed **only** by the resampler ratio, never by dropping frames. The v1 8×-trim
+- [ ] **Adaptive jitter buffer:** target = clamp(2 × jitter-peak + 2 × frame_ms, 40,
+      400) — jitter-peak is a slow-decaying running max (a p95-ish proxy); servoed
+      **only** by the resampler ratio, never by dropping frames. The v1 8×-trim
       and 500 ms starvation re-prime are gone.
 - [ ] **Drift compensation:** resampler ratio constrained to 0.995–1.005, driven by a
       PI loop on buffer-level error (~5 s time constant, 0.02 %/s slew). No
@@ -191,6 +192,9 @@ Run each long enough to be meaningful; record pass/fail + observations in §7.
 ### 5f. Instances & clients
 - [ ] **Single-instance guard:** a second host refuses to start (instance-lock port
       busy) with a clear message — no double capture, no port fight.
+      Verified live 2026-12-20: a second host exited at once with "cannot start:
+      another V audio host is already running (instance lock port 47931 busy)";
+      the running host was unaffected.
 - [ ] If/when multiple phones are supported: verify unicast routing and track-client
       pairs never cross streams. (Today's model is effectively single-client; note it.)
 
@@ -204,16 +208,18 @@ Run each long enough to be meaningful; record pass/fail + observations in §7.
       is the PC control surface: a double-click launcher that runs the host as a hidden
       background process and shows a widget window (Start / Open Dashboard / Stop). Decide
       whether a true minimise-to-tray icon is wanted (would add pystray/pywin32).
-- [ ] **Discovery:** broadcast (5200) works. **mDNS `_wpaudio._tcp` and QR pairing are
-      specified (PROTOCOL §6) but NOT yet implemented in pc_host** — implement or
-      explicitly descope before release.
+- [ ] **Discovery:** broadcast (5200) works. **mDNS `_wpaudio._tcp` and QR pairing
+      (PROTOCOL §6): decided 2026-12-20 — implement.** Host advertises, the phone
+      browses continuously, the dashboard shows a pairing QR. Landing in this
+      release; live-check on a real phone after the next host restart.
 - [ ] **Play-Store compliance:** see `RELEASE-PLAN.md` §5. **Strategic constraint:** the
       YouTube-engine build cannot pass Play review (WebView wrapper + cookie import +
-      ToS). Decide the channel (GitHub Releases vs a clean "Core" build) *before*
-      investing in Play assets.
+      ToS). Channel decided 2026-12-20: **GitHub Releases first**; a clean Play
+      "Core" build stays a later option — no Play-asset investment until then.
 - [ ] **Versioning / target SDK:** bump `versionCode` per upload; target SDK meets the
       Play deadline (API 35 now, 36 from 2026-08-31) — bump deliberately with a real
-      phone in hand (edge-to-edge insets can shift the UI).
+      phone in hand (edge-to-edge insets can shift the UI). Decision 2026-12-20: stay
+      on targetSdk 34 while the channel is GitHub-only; bump before any Play submission.
 - [ ] **Privacy / data-safety:** PRIVACY.md published with a contact; Data-safety form
       accurate (a local LAN streamer should truthfully be "no data collected").
 - [ ] **Signing / bundle:** keystore generated once + backed up + never committed;
@@ -223,16 +229,22 @@ Run each long enough to be meaningful; record pass/fail + observations in §7.
 
 ## 7. Known gaps & caveats (track to closure)
 
-- **Dashboard pps counter bug (cosmetic) — fixed in code.** `/api/status` used to
-  share a destructive delta counter with the telemetry thread, so rapid polling
-  under-reported pps. Fixed: `status()` is now a pure read and `telemetry()` solely
-  owns the rate computation (single writer, many readers). Awaits live confirmation
-  after the next host restart. *Status: fixed, uncommitted.*
-- **mDNS + QR pairing not implemented.** PROTOCOL §6 specifies them; pc_host currently
-  does broadcast discovery only. Implement or descope before release. *Status: open.*
-- **Name-based device resolution.** Implemented + unit-tested (config round-trip,
-  `_match_device`); **live verification pending** — confirm §1.3 / §5c after the next
-  host restart. *Status: awaiting live check.*
+- **Dashboard pps counter bug (cosmetic) — closed.** `/api/status` used to share a
+  destructive delta counter with the telemetry thread, so rapid polling under-reported
+  pps. Fixed: `status()` is now a pure read and `telemetry()` solely owns the rate
+  computation (single writer, many readers) — shipped in d6ba44c. Live-confirmed
+  2026-12-20: five rapid `/api/status` polls on the running host all reported a
+  stable 100.0 pps (frame_ms=10). *Status: closed (d6ba44c, live-verified).*
+- **mDNS + QR pairing — in progress.** PROTOCOL §6 specifies them; decided
+  2026-12-20 to implement rather than descope: host mDNS advertisement
+  (`_wpaudio._tcp`), phone NsdManager browsing, dashboard QR carrying a
+  `wpaudio://pair` URI. *Status: implementing this release; live phone check
+  pending after the next host restart.*
+- **Name-based device resolution — live-verified.** Implemented + unit-tested
+  (config round-trip, `_match_device`); on 2026-12-20 the host captured "CABLE Input
+  (VB-Audio Virtual Cable) [Loopback]" by name @ 48 kHz and the end-to-end ear test
+  passed. The §5c physical index-reshuffle drill (unplug/replug) is still open.
+  *Status: name resolution verified; §5c drill pending.*
 - **Stray repo clutter.** Workspace root holds many untracked dev artifacts
   (screenshots, probe scripts, `commit-msg.txt`, test APKs). They are gitignored, but
   a clean checkout/release branch should not carry them. *Status: housekeeping.*

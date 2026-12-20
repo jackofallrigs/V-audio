@@ -132,8 +132,9 @@ stops unicasting. This is the fix for audit bugs C1/C2.
    frames: previous payload repeated with 5 ms raised-cosine fade at both edges
    (audible continuity, no click). Flag bit0 set on concealment so telemetry
    can distinguish host-silence from PLC.
-3. **Adaptive jitter buffer**: target = clamp(2 × p95(arrival jitter) +
-   frame_ms, 40, 400 ms), starting from `negotiated.buffer_target_ms`.
+3. **Adaptive jitter buffer**: target = clamp(2 × jitter-peak + 2 × frame_ms,
+   40, 400 ms), where jitter-peak is a slow-decaying running max (a p95-ish
+   proxy), starting from `negotiated.buffer_target_ms`.
    Buffer level is servoed **only** by the resampler ratio (next step), never
    by dropping frames; the v1 8×-trim and 500 ms starvation re-prime are
    removed.
