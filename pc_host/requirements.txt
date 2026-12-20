@@ -1,0 +1,13 @@
+# V audio PC host - Python dependencies (Python 3.10+).
+# Install with:  py -3 -m pip install -r requirements.txt
+#
+# PyAudioWPatch: WASAPI loopback capture (the audio source).
+# zeroconf:      mDNS _wpaudio._tcp advertisement (PROTOCOL.md section 6).
+# qrcode:        pairing QR rendered as SVG on the dashboard.
+#
+# zeroconf and qrcode are optional at runtime: the host degrades
+# gracefully without them (broadcast discovery keeps working, the
+# dashboard hides the QR and explains why).
+PyAudioWPatch
+zeroconf
+qrcode

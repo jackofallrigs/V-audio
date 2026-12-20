@@ -9,9 +9,14 @@ channel with a {"set": {...}} message.
 
 import json
 import os
+import secrets
 import threading
 
 DEFAULTS = {
+    # Stable per-install identity, minted once on first start and read-only after.
+    # Advertised in the mDNS TXT record (sid) and encoded in the pairing QR (hid),
+    # per PROTOCOL.md section 6.
+    "host_id": "",
     # 0 means "use the default output device's loopback" (see --list-devices).
     "device_index": 0,
     # Durable key for the capture device: WASAPI loopback indexes reshuffle when
@@ -50,6 +55,11 @@ class Config:
                     self._migrate_v2(stored)
             except (OSError, ValueError):
                 pass
+        if not self._values.get("host_id"):
+            # First start on this machine: mint the stable identity used by
+            # mDNS (sid) and the pairing QR (hid).
+            self._values["host_id"] = secrets.token_hex(4)
+            self._save()
 
     def _migrate_v2(self, stored):
         """One-time v2 migration: idle PCM broadcast off by default (audit D-fix).
@@ -100,6 +110,9 @@ class Config:
             for key, raw in changes.items():
                 if key not in DEFAULTS:
                     rejected[key] = "unknown setting"
+                    continue
+                if key == "host_id":
+                    rejected[key] = "read-only (minted once per install)"
                     continue
                 try:
                     value = _coerce(key, raw)

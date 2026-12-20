@@ -26,6 +26,7 @@ Dependencies: pip install pyaudiowpatch
 
 import argparse
 import collections
+import io
 import json
 import os
 import socket
@@ -132,6 +133,8 @@ class Host:
         self._gate = threading.Lock()      # serialises capture restarts
         self._stop_audio = threading.Event()
         self._audio_thread_obj = None
+        self._mdns_zc = None        # zeroconf instance; None when disabled or failed
+        self._mdns_info = None      # the registered _wpaudio._tcp service info
 
         # Now-playing (SMTC) + the control sockets that want it pushed to them.
         self.now_playing = NowPlaying()
@@ -174,6 +177,7 @@ class Host:
                   f"control={args.control_port} discovery={args.discovery_port}")
         if args.dashboard_port:
             self.note(f"dashboard: http://127.0.0.1:{args.dashboard_port}")
+        self.start_mdns()
 
     # ---------- logging & config plumbing ----------
 
@@ -490,6 +494,9 @@ class Host:
     def _host_payload(self, msg, ip=None):
         return {
             "msg": msg,
+            # Protocol major version on every host message (PROTOCOL §7): v2
+            # phones may use it, v1 phones never look at it.
+            "proto": 2,
             "host": self.hostname,
             "ip": ip or self.local_ip,
             "stream_port": self.args.stream_port,
@@ -497,6 +504,83 @@ class Host:
             "sample_rate": int(self.cfg.get("sample_rate")),
             "channels": 2,
         }
+
+    # ---------- discovery: mDNS advertisement + QR pairing (PROTOCOL §6) ----------
+
+    def _pair_uri(self):
+        """Deep link a stock phone camera can open straight into the app:
+        wpaudio://pair?proto=2&ip=...&cp=...&dp=...&hid=..."""
+        host_id = str(self.cfg.get("host_id") or "")
+        return ("wpaudio://pair?proto=2"
+                f"&ip={self.local_ip}"
+                f"&cp={int(self.args.control_port)}"
+                f"&dp={int(self.args.discovery_port)}"
+                f"&hid={host_id}")
+
+    def pair_info(self):
+        """Everything the dashboard and the QR code need to pair a phone."""
+        return {"proto": 2,
+                "ip": self.local_ip,
+                "cp": int(self.args.control_port),
+                "dp": int(self.args.discovery_port),
+                "hid": str(self.cfg.get("host_id") or ""),
+                "uri": self._pair_uri()}
+
+    def qr_svg(self):
+        """Pairing QR as SVG bytes, or None when qrcode is not installed."""
+        try:
+            import qrcode
+            import qrcode.image.svg
+        except ImportError:
+            return None
+        try:
+            img = qrcode.make(self._pair_uri(), image_factory=qrcode.image.svg.SvgImage)
+            buf = io.BytesIO()
+            img.save(buf)
+            return buf.getvalue()
+        except Exception as exc:
+            self.note(f"QR generation failed: {exc}")
+            return None
+
+    def start_mdns(self):
+        """Advertise _wpaudio._tcp.local. (PROTOCOL §6) so phones find this host
+        with no manual IP entry. Optional dependency: without zeroconf the host
+        still runs and broadcast discovery keeps working."""
+        try:
+            from zeroconf import ServiceInfo, Zeroconf
+        except ImportError:
+            self.note("mDNS disabled: zeroconf not installed (pip install zeroconf)")
+            return
+        try:
+            host_id = str(self.cfg.get("host_id") or "")
+            cp = int(self.args.control_port)
+            self._mdns_info = ServiceInfo(
+                "_wpaudio._tcp.local.",
+                f"V audio {host_id}._wpaudio._tcp.local.",
+                addresses=[socket.inet_aton(self.local_ip)],
+                port=cp,
+                properties={"proto": "2", "cp": str(cp), "sid": host_id},
+            )
+            self._mdns_zc = Zeroconf()
+            self._mdns_zc.register_service(self._mdns_info)
+            self.note(f"mDNS: advertising _wpaudio._tcp '{self._mdns_info.name}' "
+                      f"({self.local_ip}:{cp})")
+        except Exception as exc:
+            self._mdns_zc = None
+            self._mdns_info = None
+            self.note(f"mDNS advertisement failed: {exc}")
+
+    def stop_mdns(self):
+        """Best-effort withdrawal so phones don't see a ghost host after quit."""
+        try:
+            if self._mdns_zc is not None and self._mdns_info is not None:
+                self._mdns_zc.unregister_service(self._mdns_info)
+            if self._mdns_zc is not None:
+                self._mdns_zc.close()
+        except Exception:
+            pass
+        self._mdns_zc = None
+        self._mdns_info = None
 
     def discovery_thread(self):
         """UDP broadcast discovery: periodically announce; answer 'discover' queries."""
@@ -890,6 +974,14 @@ class Host:
             def do_GET(self):
                 if self.path.startswith("/api/status"):
                     self._send(200, host.status())
+                elif self.path.startswith("/api/pair"):
+                    self._send(200, host.pair_info())
+                elif self.path.startswith("/api/qr.svg"):
+                    svg = host.qr_svg()
+                    if svg is None:
+                        self._send(501, {"error": "qrcode not installed (pip install qrcode)"})
+                    else:
+                        self._send(200, svg, "image/svg+xml")
                 elif self.path in ("/", "/index.html"):
                     try:
                         with open(os.path.join(HERE, "dashboard.html"), "rb") as fh:
@@ -953,6 +1045,7 @@ class Host:
 
     def shutdown(self):
         self.note("quit requested")
+        self.stop_mdns()  # withdraw _wpaudio._tcp so phones don't see a ghost host
         time.sleep(0.3)  # let the HTTP response flush first
         os._exit(0)
 

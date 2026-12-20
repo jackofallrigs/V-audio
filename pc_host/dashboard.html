@@ -66,6 +66,14 @@
   </section>
 
   <section class="card">
+    <h2>Pair phone</h2>
+    <div class="row"><label>QR code</label><span class="val"><img id="pairqr" alt="pairing QR" width="150" height="150" style="display:none;background:#fff;border-radius:8px;padding:6px"></span></div>
+    <div class="row"><label>Pairing link</label><span class="val" id="pairuri" style="word-break:break-all">&ndash;</span></div>
+    <div class="bar"><button class="ghost" id="paircopy">Copy link</button></div>
+    <div id="pairnote" style="font-size:12px;color:var(--dim);margin-top:8px">Scan with the phone camera, or let the app find this PC automatically over mDNS.</div>
+  </section>
+
+  <section class="card">
     <h2>Capture</h2>
     <div class="row"><label for="device_index">Loopback device</label>
       <select id="device_index"></select></div>
@@ -197,9 +205,33 @@ async function restart() {
   refresh();
 }
 
+async function loadPair() {
+  const noteEl = document.getElementById("pairnote");
+  const img = document.getElementById("pairqr");
+  let p;
+  try { p = await api("/api/pair"); }
+  catch (e) { setText("pairuri", "host unreachable"); return; }
+  setText("pairuri", p.uri);
+  img.onload = () => { img.style.display = ""; };
+  img.onerror = () => {
+    img.style.display = "none";
+    noteEl.textContent = "QR image unavailable (host needs the 'qrcode' package: pip install qrcode). The app can still find this PC via mDNS, broadcast discovery, or manual IP.";
+  };
+  img.src = "/api/qr.svg";
+  document.getElementById("paircopy").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(p.uri);
+      noteEl.textContent = "Pairing link copied.";
+    } catch (e) {
+      noteEl.textContent = "Could not copy automatically - select the link text instead.";
+    }
+  };
+}
+
 document.getElementById("save").addEventListener("click", save);
 document.getElementById("restart").addEventListener("click", restart);
 refresh();
+loadPair();
 setInterval(refresh, 2000);
 </script>
 </body>
