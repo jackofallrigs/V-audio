@@ -8,6 +8,9 @@
 !/README.md
 !/PRIVACY.md
 !/RELEASE-PLAN.md
+!/AUDIO-AUDIT.md
+!/PROTOCOL.md
+!/VERIFICATION.md
 !/.gitignore
 
 # --- youtube-storm (PC app) ---
@@ -33,6 +36,8 @@ pc_host/__pycache__/
 pc_host/*.pyc
 pc_host/bridge.json
 pc_host/cmd.json
+pc_host/*.v2migrated
+pc_host/smoke_*.txt
 
 # --- hard safety net: never commit session cookies or signing keys ---
 session*.json

@@ -18,7 +18,7 @@ DEFAULTS = {
     "channels": 2,
     "frame_ms": 10,
     "host_gain_db": 0.0,      # applied by the PC before sending
-    "send_when_idle": True,   # broadcast PCM when no phone has connected yet
+    "send_when_idle": False,  # v2: PCM only flows to a connected phone (audit D-fix)
     "verbose": False,         # log every control/discovery message
 }
 
@@ -39,11 +39,30 @@ class Config:
             try:
                 with open(path, "r", encoding="utf-8") as fh:
                     stored = json.load(fh)
-                for key in DEFAULTS:
-                    if key in stored:
-                        self._values[key] = stored[key]
+                if isinstance(stored, dict):
+                    for key in DEFAULTS:
+                        if key in stored:
+                            self._values[key] = stored[key]
+                    self._migrate_v2(stored)
             except (OSError, ValueError):
                 pass
+
+    def _migrate_v2(self, stored):
+        """One-time v2 migration: idle PCM broadcast off by default (audit D-fix).
+
+        Marker file next to the config so a user who deliberately re-enables
+        send_when_idle later is not silently flipped back on every start.
+        """
+        marker = self.path + ".v2migrated"
+        if os.path.exists(marker):
+            return
+        try:
+            if stored.get("send_when_idle") is True:
+                self._values["send_when_idle"] = False
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("1")
+        except OSError:
+            pass
 
     def add_listener(self, fn):
         """fn(changed: dict) runs after every accepted change."""

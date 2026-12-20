@@ -6,6 +6,15 @@ WASAPI loopback capture -> 16-bit PCM over UDP on the LAN, with a TCP JSON contr
 channel (handshake + latency ping), UDP broadcast discovery, and a local web
 dashboard for changing host settings while it runs.
 
+Protocol v2 (see PROTOCOL.md): the PortAudio callback only memcpy's captured
+frames into a lock-protected ring; a dedicated packetizer thread builds
+16-byte-header v2 datagrams (magic/version/flags/codec/seq/capture-ts) and
+sends them bit-perfect - gain is never baked into the payload. The control
+channel negotiates capabilities in v2_hello/v2_ack, syncs volume as a float
+scalar, exchanges 1 Hz heartbeats with jitter/loss telemetry in both
+directions, and declares a dead peer after 2.5x the heartbeat interval.
+v1 phones (4-byte-seq headers, gain baked in) are still served per-connection.
+
 Usage:
     py pc_host.py                       # defaults, dashboard at http://127.0.0.1:8765
     py pc_host.py --list-devices        # see loopback device indexes
@@ -24,6 +33,7 @@ import struct
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pyaudiowpatch as pyaudio
@@ -41,6 +51,15 @@ ANNOUNCE_INTERVAL = 10.0
 TELEMETRY_INTERVAL = 2.0
 TRACK_INTERVAL = 1.0
 LOG_LINES = 60
+# Protocol v2 timing (PROTOCOL.md sections 3 and 8).
+HB_INTERVAL = 1.0                 # host heartbeat cadence, seconds
+STALE_AFTER = 10.0                # phone declared stale after this much silence
+RING_CUSHION_FRAMES = 40          # capture ring depth (~40 frames = 400 ms)
+RATE_TO_CODEC = {48000: 0, 44100: 1}
+# Single-instance guard: a lock socket on this fixed loopback port, bound
+# WITHOUT SO_REUSEADDR so a second host process cannot steal it (Windows lets
+# SO_REUSEADDR sockets rebind an in-use port, so the control port can't guard).
+INSTANCE_LOCK_PORT = 47931
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "host_settings.json")
@@ -85,9 +104,19 @@ class Host:
         self.seq = 0
         self.packets = 0
         self.last_packets = 0
-        self.dropped = 0
+        self.overruns = 0          # capture frames dropped locally (ring full)
         self.client_addr = None
         self.connected = False
+        self.client_proto = 1      # 1 = legacy v1 phone, 2 = v2 phone
+        self.session_id = ""
+        self.last_phone_ctl = 0.0  # wall time of the phone's last control traffic
+        self.phone_phb = {}        # latest phone heartbeat (buffer/loss/drift)
+        self.phone_volume_local = None
+        self.volume_scalar = 1.0   # single gain authority; 1.0 = bit-perfect
+        self.started_at = time.time()
+        self._streaming = False
+        self._ring = collections.deque()
+        self._ring_lock = threading.Lock()
         self.latency_ms = None
         self.local_ip = get_local_ip()
         self.hostname = socket.gethostname()
@@ -110,6 +139,18 @@ class Host:
         self._last_bridge_raw = None
         self._last_vstate = None
         self._last_vstate_at = None
+
+        # Single-instance guard first: a dedicated lock socket bound WITHOUT
+        # SO_REUSEADDR. Windows lets SO_REUSEADDR sockets rebind an in-use
+        # port, so the control port itself cannot detect a duplicate host.
+        self._instance_lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if not getattr(args, "multi_instance", False):
+            try:
+                self._instance_lock.bind(("127.0.0.1", INSTANCE_LOCK_PORT))
+            except OSError as exc:
+                self._instance_lock.close()
+                raise OSError(f"another V audio host is already running "
+                              f"(instance lock port {INSTANCE_LOCK_PORT} busy)") from exc
 
         self.stream_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.stream_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -144,6 +185,24 @@ class Host:
         self.note(f"settings changed: {json.dumps(changed)}")
         if "sample_rate" in changed or "device_index" in changed or "frame_ms" in changed:
             threading.Thread(target=self.restart_capture, daemon=True).start()
+            # Tell the phone so it rebuilds its output chain instead of playing
+            # mismatched-rate data until the buffer trim silently skips (audit B4).
+            if self.connected and self.client_addr:
+                event = ("rate_changed" if "sample_rate" in changed
+                         else "device_changed" if "device_index" in changed
+                         else "capture_restarted")
+                rate = int(self.cfg.get("sample_rate"))
+                self._broadcast_track({"stream_event": {
+                    "event": event,
+                    "negotiated": {
+                        "sample_rate": rate,
+                        "channels": 2,
+                        "bit_depth": 16,
+                        "codec": RATE_TO_CODEC.get(rate, 0),
+                        "frame_ms": int(self.cfg.get("frame_ms")),
+                        "buffer_target_ms": 120,
+                    },
+                }})
 
     def _enumerate_devices(self):
         """List WASAPI loopback-capable devices for the dashboard picker."""
@@ -217,7 +276,15 @@ class Host:
             self.note(f"capture worker failed: {exc}")
 
     def audio_thread(self, stop):
-        """WASAPI loopback capture -> framed UDP packets."""
+        """WASAPI loopback capture -> ring -> v2 packetizer.
+
+        The PortAudio callback runs on the host API thread and only appends
+        (capture_ts, bytes) to a lock-protected ring; framing, header building
+        and the socket live on the packetizer thread, so capture never waits
+        behind the GIL-heavy control, discovery or dashboard paths. Payloads
+        stay bit-perfect in v2: gain is a control-channel scalar, and only
+        legacy v1 clients still get gain baked into the payload.
+        """
         rate = int(self.cfg.get("sample_rate"))
         frame_ms = int(self.cfg.get("frame_ms"))
         frames = max(1, int(rate * frame_ms / 1000))
@@ -227,6 +294,20 @@ class Host:
             self.note(f"no loopback device available: {exc}")
             return
         self.device_name = dev["name"]
+        codec = RATE_TO_CODEC.get(rate, 0)
+        with self._ring_lock:
+            self._ring.clear()
+        ring_frames = RING_CUSHION_FRAMES
+
+        def callback(in_data, frame_count, time_info, status_flags):
+            # Hot path: append to the ring, never touch sockets or JSON here.
+            with self._ring_lock:
+                if len(self._ring) >= ring_frames:
+                    self._ring.popleft()   # drop the oldest frame: latency first
+                    self.overruns += 1
+                self._ring.append((time.perf_counter_ns() // 1000, in_data))
+            return (None, pyaudio.paContinue)
+
         p = pyaudio.PyAudio()
         stream = None
         try:
@@ -235,40 +316,66 @@ class Host:
                             format=pyaudio.paInt16,
                             input=True,
                             frames_per_buffer=frames,
-                            input_device_index=dev["index"])
+                            input_device_index=dev["index"],
+                            stream_callback=callback)
         except Exception as exc:
             self.note(f"could not open {self.device_name} at {rate} Hz: {exc}")
             p.terminate()
             return
+        self._streaming = True
         self.note(f"capturing '{self.device_name}' @ {rate} Hz, {frame_ms} ms frames")
 
+        packer = threading.Thread(target=self._packetizer, args=(stop, codec),
+                                  daemon=True, name="wpaudio-packetize")
+        packer.start()
         try:
             while not stop.is_set():
-                data = stream.read(frames, exception_on_overflow=False)
-                # Host-side gain is applied here; the phone applies its own on top.
-                g = float(self.cfg.get("host_gain_db"))
-                if abs(g) > 1e-3:
-                    data = _apply_gain(data, g)
-                header = struct.pack("!I", self.seq & 0xFFFFFFFF)
-                self.seq = (self.seq + 1) & 0xFFFFFFFF
-                packet = header + data
-                target = self.client_addr
-                if target:
-                    self.stream_sock.sendto(packet, target)
-                    self.packets += 1
-                elif self.cfg.get("send_when_idle"):
-                    self.stream_sock.sendto(packet, ("255.255.255.255", self.args.stream_port))
-                    self.packets += 1
+                time.sleep(0.2)
         except Exception as exc:
             if not stop.is_set():
                 self.note(f"audio loop stopped: {exc}")
         finally:
+            stop.set()
+            packer.join(timeout=2.0)
+            self._streaming = False
             try:
                 stream.stop_stream()
             except Exception:
                 pass
             stream.close()
             p.terminate()
+
+    def _packetizer(self, stop, codec):
+        """Pop ring frames and send them as framed UDP datagrams.
+
+        v2 datagram: 16-byte header (magic, version, flags, codec, seq,
+        capture timestamp) + bit-perfect PCM. v1 (legacy phone or idle
+        broadcast): 4-byte seq header + gain-baked PCM, per PROTOCOL.md §7.
+        """
+        while not stop.is_set():
+            with self._ring_lock:
+                item = self._ring.popleft() if self._ring else None
+            if item is None:
+                time.sleep(0.001)
+                continue
+            ts_us, data = item
+            target = self.client_addr
+            proto = self.client_proto if target else 1
+            if proto == 2:
+                packet = struct.pack("!BBBBIQ", 0x56, 2, 0, codec,
+                                     self.seq & 0xFFFFFFFF, ts_us) + data
+            else:
+                g = float(self.cfg.get("host_gain_db"))
+                if abs(g) > 1e-3:
+                    data = _apply_gain(data, g)
+                packet = struct.pack("!I", self.seq & 0xFFFFFFFF) + data
+            self.seq = (self.seq + 1) & 0xFFFFFFFF
+            self.packets += 1
+            if target:
+                self.stream_sock.sendto(packet, target)
+            elif self.cfg.get("send_when_idle"):
+                self.stream_sock.sendto(
+                    packet, ("255.255.255.255", self.args.stream_port))
 
     # ---------- discovery ----------
 
@@ -438,8 +545,11 @@ class Host:
                     if len(buf) > 65536:
                         buf = b""
                     continue
+                self.last_phone_ctl = time.time()
                 buf = b""
-                if "hello" in msg:
+                if "v2_hello" in msg:
+                    pair = self._handle_v2_hello(msg["v2_hello"] or {}, addr, conn)
+                elif "hello" in msg:
                     h = msg["hello"] or {}
                     self.client_addr = (h.get("addr") or addr[0], int(h.get("port") or self.args.stream_port))
                     self.connected = True
@@ -502,9 +612,27 @@ class Host:
                         ok = False
                     with send_lock:
                         conn.sendall((json.dumps({"cmd_ack": {"ts": cmd.get("ts"), "ok": ok}}) + "\n").encode())
+                elif "time_sync" in msg:
+                    ts = msg["time_sync"] or {}
+                    reply = {"time_sync_reply": {"seq": ts.get("seq"), "t0": ts.get("t0"),
+                                                 "t1": time.perf_counter_ns() // 1000}}
+                    with send_lock:
+                        conn.sendall((json.dumps(reply) + "\n").encode())
+                elif "volume_local" in msg:
+                    v = msg["volume_local"] or {}
+                    self.phone_volume_local = v.get("scalar")
+                    reply = {"volume_ack": {"scalar": self.phone_volume_local,
+                                            "source": "phone"}}
+                    with send_lock:
+                        conn.sendall((json.dumps(reply) + "\n").encode())
+                elif "volume_ack" in msg:
+                    pass  # echo for UI parity; nothing to do host-side
+                elif "phb" in msg:
+                    self.phone_phb = msg["phb"] or {}
                 elif "disconnect" in msg:
                     self.connected = False
                     self.client_addr = None
+                    self.client_proto = 1
                     self.note(f"phone disconnected: {addr[0]}")
                     break
         except (ConnectionResetError, BrokenPipeError, OSError):
@@ -519,6 +647,79 @@ class Host:
                 conn.close()
             except OSError:
                 pass
+
+    # ---------- v2 protocol (PROTOCOL.md) ----------
+
+    def _handle_v2_hello(self, h, addr, conn):
+        """Capability negotiation + session bookkeeping (PROTOCOL.md §2)."""
+        listen = int(h.get("listen_port") or self.args.stream_port)
+        resume = h.get("resume") or {}
+        resuming = bool(resume.get("session_id"))
+        self.client_addr = (h.get("addr") or addr[0], listen)
+        self.client_proto = 2
+        self.connected = True
+        self.session_id = resume.get("session_id") or uuid.uuid4().hex[:16]
+        caps = h.get("caps") or {}
+        rates = [r for r in (caps.get("rates") or []) if r in SUPPORTED_RATES]
+        cur = int(self.cfg.get("sample_rate"))
+        if rates and cur not in rates:
+            pick = max(rates)
+            self.note(f"phone caps {rates}; host rate {cur} -> {pick}")
+            self.cfg.update({"sample_rate": pick})
+            cur = pick
+        pair = self._register_track_client(conn)
+        self._broadcast_track({"v2_ack": {
+            "proto": 2,
+            "session_id": self.session_id,
+            "negotiated": {
+                "sample_rate": cur,
+                "channels": 2,
+                "bit_depth": 16,
+                "codec": RATE_TO_CODEC.get(cur, 0),
+                "frame_ms": int(self.cfg.get("frame_ms")),
+                "buffer_target_ms": 120,
+            },
+            "host_id": self.hostname,
+            "resume_ok": resuming,
+            "host_us": time.perf_counter_ns() // 1000,
+            "volume_scalar": self.volume_scalar,
+        }})
+        self.note(f"v2 phone {self.client_addr[0]}:{listen} connected "
+                  f"(session {self.session_id[:8]})")
+        return pair
+
+    def set_volume(self, scalar):
+        """Move the single gain authority and push it to the phone (15 ms ramp there)."""
+        self.volume_scalar = max(0.0, min(1.0, float(scalar)))
+        if self.connected and self.client_addr:
+            self._broadcast_track({"volume": {"scalar": self.volume_scalar,
+                                              "ramp_ms": 15, "source": "host"}})
+        self.note(f"volume scalar -> {self.volume_scalar:.2f}")
+        return self.volume_scalar
+
+    def heartbeat_thread(self):
+        """1 Hz host heartbeat + stale-peer detection (PROTOCOL.md §3)."""
+        last = self.packets
+        while True:
+            time.sleep(HB_INTERVAL)
+            pps = self.packets - last
+            last = self.packets
+            if self.connected and self.client_addr:
+                self._broadcast_track({"hb": {
+                    "host_us": time.perf_counter_ns() // 1000,
+                    "pps": pps,
+                    "lost_frames": self.overruns,
+                    "uptime_s": int(time.time() - self.started_at),
+                    "device": getattr(self, "device_name", "-"),
+                    "state": "streaming" if self._streaming else "idle",
+                    "volume_scalar": self.volume_scalar,
+                    "session_id": self.session_id,
+                }})
+                if time.time() - self.last_phone_ctl > STALE_AFTER:
+                    self.note("phone went stale; stopped unicast until it returns")
+                    self.connected = False
+                    self.client_addr = None
+                    self.client_proto = 1
 
     # ---------- dashboard ----------
 
@@ -539,7 +740,11 @@ class Host:
             "latency_ms": self.latency_ms,
             "connected": self.connected,
             "client_addr": f"{self.client_addr[0]}:{self.client_addr[1]}" if self.client_addr else "",
-            "dropped": self.dropped,
+            "overruns": self.overruns,
+            "volume_scalar": self.volume_scalar,
+            "client_proto": self.client_proto,
+            "session_id": self.session_id,
+            "phb": self.phone_phb,
             "ports": {"stream": self.args.stream_port,
                       "control": self.args.control_port,
                       "discovery": self.args.discovery_port,
@@ -604,6 +809,10 @@ class Host:
                 elif self.path.startswith("/api/quit"):
                     self._send(200, {"ok": True})
                     threading.Thread(target=host.shutdown, daemon=True).start()
+                elif self.path.startswith("/api/volume"):
+                    body = _parse_json(raw) or {}
+                    scalar = host.set_volume(body.get("scalar", 1.0))
+                    self._send(200, {"volume_scalar": scalar})
                 elif self.path.startswith("/api/rescan"):
                     host._enumerate_devices()
                     self._send(200, {"devices": host.devices})
@@ -639,6 +848,7 @@ class Host:
             threading.Thread(target=self.control_thread, daemon=True, name="wpaudio-control"),
             threading.Thread(target=self.telemetry, daemon=True, name="wpaudio-telemetry"),
             threading.Thread(target=self.track_thread, daemon=True, name="wpaudio-track"),
+            threading.Thread(target=self.heartbeat_thread, daemon=True, name="wpaudio-heartbeat"),
         ]
         self.now_playing.start()
         if self.args.dashboard_port:
@@ -697,6 +907,8 @@ def main():
     ap.add_argument("--cmd-file", default=os.path.join(default_bridge_dir, "cmd.json"),
                     help="command file written for the V desktop app to pick up")
     ap.add_argument("--list-devices", action="store_true", help="print loopback devices and exit")
+    ap.add_argument("--multi-instance", action="store_true",
+                    help="skip the single-instance lock (dev/testing only)")
     args = ap.parse_args()
 
     if args.list_devices:
@@ -705,7 +917,11 @@ def main():
     if args.sample_rate is not None and args.sample_rate not in SUPPORTED_RATES:
         ap.error(f"--sample-rate must be one of {', '.join(map(str, SUPPORTED_RATES))}")
 
-    host = Host(args)
+    try:
+        host = Host(args)
+    except OSError as exc:
+        print(f"cannot start: {exc}", flush=True)
+        sys.exit(2)
     host.run()
 
 
