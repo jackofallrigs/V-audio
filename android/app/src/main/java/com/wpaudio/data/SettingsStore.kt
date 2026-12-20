@@ -37,6 +37,10 @@ object SettingsKeys {
     val BACKGROUND_MODE = stringPreferencesKey("background_mode")
     /** Persisted content:// Uri of the custom background image. */
     val CUSTOM_BG_URI = stringPreferencesKey("custom_bg_uri")
+    /** One-shot flag: the battery-optimization nudge has already been shown
+     *  (granted or declined), so the app never asks twice. Not part of the
+     *  Settings model — read/written directly like JITTER_MIGRATED. */
+    val BATTERY_PROMPT_SHOWN = booleanPreferencesKey("battery_prompt_shown")
 }
 
 data class Settings(
@@ -91,6 +95,16 @@ suspend fun migrateJitter(ds: DataStore<Preferences>) {
     } else {
         ds.edit { p -> p[SettingsKeys.JITTER_MIGRATED] = true }
     }
+}
+
+/** Whether the one-time battery-optimization nudge has already been shown. */
+suspend fun isBatteryPromptShown(ds: DataStore<Preferences>): Boolean =
+    ds.data.first()[SettingsKeys.BATTERY_PROMPT_SHOWN] == true
+
+/** Record that the battery-optimization nudge has been shown (granted or
+ *  declined) so the app never asks twice. */
+suspend fun markBatteryPromptShown(ds: DataStore<Preferences>) {
+    ds.edit { p -> p[SettingsKeys.BATTERY_PROMPT_SHOWN] = true }
 }
 
 suspend fun updateSettings(ds: DataStore<Preferences>, settings: Settings) {

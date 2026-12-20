@@ -26,7 +26,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -53,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import com.wpaudio.data.Settings
+import com.wpaudio.data.isBatteryPromptShown
+import com.wpaudio.data.markBatteryPromptShown
 import com.wpaudio.data.migrateJitter
 import com.wpaudio.data.readSettings
 import com.wpaudio.data.settingsDataStore
@@ -884,6 +888,10 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             )
+            // One-time nudge: the first time a PC stream connects, offer to
+            // exempt the app from battery optimization so Doze can't suspend
+            // the stream when the screen sleeps.
+            BatteryPromptGate(link)
         }
     }
 
@@ -892,5 +900,59 @@ class MainActivity : ComponentActivity() {
         // lives on in PlayerService scope until the service is stopped.
         YtmEngine.detachHiddenHost(this)
         super.onDestroy()
+    }
+}
+
+/**
+ * One-time nudge: the first time a PC stream reaches CONNECTED while the app is
+ * still subject to battery optimization, offer to request an exemption so
+ * Android's Doze mode can't suspend the stream when the screen sleeps. Asked at
+ * most once (the flag is persisted); the exemption itself is granted through the
+ * system dialog, so the use stays user-initiated and Play-policy compliant.
+ */
+@Composable
+private fun BatteryPromptGate(link: LinkSnapshot) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var show by remember { mutableStateOf(false) }
+
+    LaunchedEffect(link.status) {
+        if (link.status == LinkStatus.CONNECTED &&
+            Battery.isOptimized(ctx) &&
+            !isBatteryPromptShown(ctx.settingsDataStore)
+        ) {
+            show = true
+        }
+    }
+
+    if (show) {
+        AlertDialog(
+            onDismissRequest = {
+                show = false
+                scope.launch { markBatteryPromptShown(ctx.settingsDataStore) }
+            },
+            title = { Text("Keep streaming in the background?") },
+            text = {
+                Text(
+                    "Android's battery optimizer can pause V audio when the screen " +
+                        "turns off, cutting off playback from your PC. Allowing " +
+                        "unrestricted background access keeps the stream alive. You " +
+                        "can change this later in your phone's battery settings."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    show = false
+                    Battery.requestExemption(ctx)
+                    scope.launch { markBatteryPromptShown(ctx.settingsDataStore) }
+                }) { Text("Allow") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    show = false
+                    scope.launch { markBatteryPromptShown(ctx.settingsDataStore) }
+                }) { Text("Not now") }
+            }
+        )
     }
 }

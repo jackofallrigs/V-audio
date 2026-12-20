@@ -8,6 +8,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Real-time streaming must keep its network alive while the screen is
+         off; Android's Doze/battery optimizer can otherwise suspend it. Users
+         grant an exemption via a system dialog (user-initiated, so the
+         Play policy for this permission is satisfied). See Battery.kt. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <application
         android:allowBackup="true"
